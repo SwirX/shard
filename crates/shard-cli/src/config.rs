@@ -53,6 +53,8 @@ pub struct DownloadSection {
     pub checkpoint_ms: u64,
     #[serde(default = "default_resume")]
     pub resume: bool,
+    #[serde(default = "default_rate_limit")]
+    pub rate_limit: u64,
     #[serde(default = "default_download_dir")]
     pub download_dir: String,
 }
@@ -67,6 +69,7 @@ impl Default for DownloadSection {
             retry_max_ms: default_retry_max_ms(),
             checkpoint_ms: default_checkpoint_ms(),
             resume: default_resume(),
+            rate_limit: default_rate_limit(),
             download_dir: default_download_dir(),
         }
     }
@@ -127,6 +130,10 @@ fn default_checkpoint_ms() -> u64 {
 
 fn default_resume() -> bool {
     true
+}
+
+fn default_rate_limit() -> u64 {
+    0
 }
 
 fn default_download_dir() -> String {
@@ -256,7 +263,7 @@ impl Config {
         Ok(())
     }
 
-    pub fn keys() -> [&'static str; 16] {
+    pub fn keys() -> [&'static str; 17] {
         [
             "color",
             "prefer-eyecandy",
@@ -267,6 +274,7 @@ impl Config {
             "retry_max_ms",
             "checkpoint_ms",
             "resume",
+            "rate_limit",
             "download_dir",
             "filetype.video",
             "filetype.image",
@@ -310,7 +318,7 @@ fn parse_set_value<'a>(
     let (section, field): (Section, &str) = match key {
         "color" | "prefer-eyecandy" => (Section::Style, key),
         "connections" | "chunk_size" | "max_attempts" | "retry_base_ms" | "retry_max_ms"
-        | "checkpoint_ms" | "resume" | "download_dir" => (Section::Download, key),
+        | "checkpoint_ms" | "resume" | "rate_limit" | "download_dir" => (Section::Download, key),
         "filetype.video" | "filetype.image" | "filetype.audio" | "filetype.archive"
         | "filetype.document" | "filetype.other" => (
             Section::Filetype,
@@ -333,6 +341,7 @@ fn parse_set_value<'a>(
         "resume" => toml::Value::Boolean(parse_bool(value, field)?),
         "connections" | "chunk_size" | "max_attempts" | "retry_base_ms" | "retry_max_ms"
         | "checkpoint_ms" => toml::Value::Integer(parse_positive(value, field)?),
+        "rate_limit" => toml::Value::Integer(parse_non_negative(value, field)?),
         _ => toml::Value::String(value.to_string()),
     };
     Ok((section, field, parsed))
@@ -367,6 +376,19 @@ fn parse_positive(value: &str, field: &str) -> std::io::Result<i64> {
     Ok(parsed)
 }
 
+/// Rate limits and other "off" switches are allowed to be zero.
+fn parse_non_negative(value: &str, field: &str) -> std::io::Result<i64> {
+    let parsed: i64 = value
+        .parse()
+        .map_err(|_| std::io::Error::other(format!("{field} must be a non-negative integer")))?;
+    if parsed < 0 {
+        return Err(std::io::Error::other(format!(
+            "{field} must be a non-negative integer"
+        )));
+    }
+    Ok(parsed)
+}
+
 const SHARD_CONF_SAMPLE: &str = r#"# shard.conf - at ~/.config/shard/shard.conf (or $XDG_CONFIG_HOME/shard/shard.conf)
 # Every key is optional; omitted keys fall back to the built-in defaults shown here.
 
@@ -382,6 +404,7 @@ retry_base_ms = 500
 retry_max_ms = 30000
 checkpoint_ms = 3000
 resume = true
+rate_limit = 0 # max transfer rate in bytes per second; 0 = unlimited
 download_dir = "~/Downloads" # base dir when -o is omitted; ~ is expanded
 
 [filetype]
@@ -451,9 +474,22 @@ mod tests {
         let path = scratch();
         Config::set_at(&path, "chunk_size", "4194304").unwrap();
         Config::set_at(&path, "prefer-eyecandy", "true").unwrap();
+        Config::set_at(&path, "rate_limit", "1048576").unwrap();
         let config = Config::load_from(&path).unwrap();
         assert_eq!(config.download.chunk_size, 4 * 1024 * 1024);
         assert!(config.style.prefer_eyecandy);
+        assert_eq!(config.download.rate_limit, 1024 * 1024);
+    }
+
+    #[test]
+    fn rate_limit_defaults_to_zero_and_accepts_zero() {
+        let config = Config::load_from(&scratch()).unwrap();
+        assert_eq!(config.download.rate_limit, 0);
+        let path = scratch();
+        Config::set_at(&path, "rate_limit", "0").unwrap();
+        Config::set_at(&path, "rate_limit", "-1").unwrap_err();
+        let config = Config::load_from(&path).unwrap();
+        assert_eq!(config.download.rate_limit, 0);
     }
 
     #[test]

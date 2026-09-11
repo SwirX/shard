@@ -27,6 +27,7 @@ pub async fn attach_download(
     url: &str,
     dest: Option<&str>,
     connections: Option<u32>,
+    rate: Option<u64>,
 ) -> anyhow::Result<Attach> {
     let socket = control_socket_path();
     let mut client = match shard_socket::Client::connect(&socket).await {
@@ -38,6 +39,7 @@ pub async fn attach_download(
             url: url.to_string(),
             dest: dest.map(|value| value.to_string()),
             connections,
+            rate_limit: rate,
         })
         .await?
     {
@@ -100,7 +102,12 @@ impl DaemonBackend {
         })
     }
 
-    async fn start_download(&self, url: &str, dest: Option<String>) -> Response {
+    async fn start_download(
+        &self,
+        url: &str,
+        dest: Option<String>,
+        rate_limit: Option<u64>,
+    ) -> Response {
         let id = new_id();
         let (dest_path, routing) = self.resolve_dest(dest);
         let options = DownloadOptions {
@@ -114,7 +121,7 @@ impl DaemonBackend {
             checkpoint_interval: Duration::from_millis(self.conf.download.checkpoint_ms),
             resume: self.conf.download.resume,
             routing,
-            rate_limit_bytes_per_sec: 0,
+            rate_limit_bytes_per_sec: rate_limit.unwrap_or(self.conf.download.rate_limit),
         };
         let (progress_tx, mut progress_rx) = mpsc::channel(1024);
         let handle = match self.manager.start(&options, Some(progress_tx)) {
@@ -250,7 +257,12 @@ impl Backend for DaemonBackend {
     async fn handle(&self, request: Request) -> Response {
         match request {
             Request::Ping => Response::Pong,
-            Request::Start { url, dest, .. } => self.start_download(&url, dest).await,
+            Request::Start {
+                url,
+                dest,
+                rate_limit,
+                ..
+            } => self.start_download(&url, dest, rate_limit).await,
             Request::List => self.list().await,
             Request::Status { id } => self.status(&id).await,
             Request::Pause { id } => self.control(&id, Controller::pause).await,

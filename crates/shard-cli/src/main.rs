@@ -46,6 +46,11 @@ enum Command {
         max_attempts: Option<u32>,
         #[arg(
             long,
+            help = "max transfer rate in bytes per second, 0 = unlimited (default: config or 0)"
+        )]
+        limit: Option<u64>,
+        #[arg(
+            long,
             num_args = 0..=1,
             default_missing_value = "true",
             help = "prefer Nerd Font eyecandy over TTY-safe hash glyphs (overrides shard.conf)"
@@ -142,6 +147,7 @@ async fn main() -> anyhow::Result<()> {
             output,
             chunk_size,
             max_attempts,
+            limit,
             eyecandy,
             color,
             via_daemon,
@@ -156,7 +162,7 @@ async fn main() -> anyhow::Result<()> {
                     .as_ref()
                     .map(|path| path.to_string_lossy().into_owned());
                 let conn = connections.map(|value| value as u32);
-                match daemon::attach_download(&url, dest.as_deref(), conn).await? {
+                match daemon::attach_download(&url, dest.as_deref(), conn, limit).await? {
                     daemon::Attach::Started(id) => {
                         println!("started {id} in the daemon");
                         println!("  watch via: shard status {id}");
@@ -210,7 +216,7 @@ async fn main() -> anyhow::Result<()> {
                 checkpoint_interval: Duration::from_millis(conf.download.checkpoint_ms),
                 resume: conf.download.resume,
                 routing,
-                rate_limit_bytes_per_sec: 0,
+                rate_limit_bytes_per_sec: limit.unwrap_or(conf.download.rate_limit),
             };
             run_download_cli(opts, style, None).await?;
         }
