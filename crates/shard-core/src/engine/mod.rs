@@ -8,6 +8,7 @@ pub mod manifest;
 pub mod metadata;
 pub mod planner;
 pub mod progress;
+pub mod rate;
 pub mod retry;
 pub mod sockets;
 pub mod stream;
@@ -28,3 +29,4 @@ pub use manager::{
     OutcomeStatus,
 };
 pub use progress::ProgressEvent;
+pub use rate::RateLimiter;

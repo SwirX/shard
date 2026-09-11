@@ -70,6 +70,38 @@ async fn scrambled_completion_stays_byte_perfect() {
 }
 
 #[tokio::test]
+async fn rate_limit_throttles_the_worker_pool() {
+    let body = deterministic_body(1024 * 1024, 7);
+    let server = TestServer::spawn_with(body.clone(), ServerFeatures::default()).await;
+    let dest = scratch_path("rate.bin");
+    let manager = DownloadManager::new().unwrap();
+    let started = Instant::now();
+    let outcome = manager
+        .download(
+            &DownloadOptions {
+                url: server.url(),
+                dest_path: dest.clone(),
+                connections: 2,
+                chunk_size: 64 * 1024,
+                rate_limit_bytes_per_sec: 256 * 1024,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    let on_disk = std::fs::read(&dest).unwrap();
+    let _ = std::fs::remove_file(&dest);
+    assert_eq!(on_disk, body);
+    assert_eq!(outcome.sha256, expected_sha256(&body));
+    assert!(
+        elapsed.as_secs() >= 3,
+        "1 MiB at 256 KiB/s should sleep about 4s, took {elapsed:?}"
+    );
+}
+
+#[tokio::test]
 async fn failed_chunk_is_requeued_and_recovers() {
     let body = deterministic_body(256 * 1024, 99);
     let mut drop_once = HashMap::new();

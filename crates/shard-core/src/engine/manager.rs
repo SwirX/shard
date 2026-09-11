@@ -8,6 +8,7 @@ use crate::engine::manifest::{
 use crate::engine::metadata::{RemoteMetadata, RemoteResolver};
 use crate::engine::planner::{Chunk, ChunkPlan};
 use crate::engine::progress::ProgressEvent;
+use crate::engine::rate::RateLimiter;
 use crate::engine::retry::RetryPolicy;
 use crate::engine::verify::Sha256Hasher;
 use crate::engine::worker::{PoolConfig, WorkerPool};
@@ -33,6 +34,10 @@ pub struct DownloadOptions {
     /// When set, the destination is resolved as `<dest_path>/<category>/<name>`
     /// with the category picked from the file extension.
     pub routing: Option<FiletypeRouting>,
+    /// Maximum aggregate transfer rate in bytes per second; zero = unlimited.
+    /// Applies to chunked downloads (range-negotiating servers), which is the
+    /// path every multi-connection transfer takes.
+    pub rate_limit_bytes_per_sec: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +61,7 @@ impl Default for DownloadOptions {
             checkpoint_interval: Duration::from_secs(3),
             resume: true,
             routing: None,
+            rate_limit_bytes_per_sec: 0,
         }
     }
 }
@@ -63,6 +69,14 @@ impl Default for DownloadOptions {
 fn retry_policy(options: &DownloadOptions) -> RetryPolicy {
     RetryPolicy::new(options.max_attempts)
         .with_delays(options.retry_base_delay, options.retry_max_delay)
+}
+
+fn rate_limiter(options: &DownloadOptions) -> Option<RateLimiter> {
+    if options.rate_limit_bytes_per_sec == 0 {
+        None
+    } else {
+        Some(RateLimiter::new(options.rate_limit_bytes_per_sec))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,6 +206,7 @@ async fn run_download(
         PoolConfig {
             connections: options.connections,
             retry: retry_policy(&options),
+            rate: rate_limiter(&options),
         },
         progress_tx.clone(),
     );

@@ -114,6 +114,7 @@ impl DaemonBackend {
             checkpoint_interval: Duration::from_millis(self.conf.download.checkpoint_ms),
             resume: self.conf.download.resume,
             routing,
+            rate_limit_bytes_per_sec: 0,
         };
         let (progress_tx, mut progress_rx) = mpsc::channel(1024);
         let handle = match self.manager.start(&options, Some(progress_tx)) {

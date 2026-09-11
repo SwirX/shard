@@ -210,6 +210,7 @@ async fn main() -> anyhow::Result<()> {
                 checkpoint_interval: Duration::from_millis(conf.download.checkpoint_ms),
                 resume: conf.download.resume,
                 routing,
+                rate_limit_bytes_per_sec: 0,
             };
             run_download_cli(opts, style, None).await?;
         }
@@ -268,6 +269,7 @@ async fn resume_cli(id: &str) -> anyhow::Result<()> {
         checkpoint_interval: Duration::from_millis(conf.download.checkpoint_ms),
         resume: true,
         routing: None,
+        rate_limit_bytes_per_sec: 0,
     };
     println!(
         "relaunching {} (partial data resumes via sidecar)",
@@ -544,6 +546,7 @@ async fn redo_cli(id_or_url: &str) -> anyhow::Result<()> {
         checkpoint_interval: Duration::from_millis(conf.download.checkpoint_ms),
         resume: conf.download.resume,
         routing: None,
+        rate_limit_bytes_per_sec: 0,
     };
     run_download_cli(opts, style, Some(row.id.clone())).await
 }

@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 pub struct PoolConfig {
     pub connections: usize,
     pub retry: RetryPolicy,
+    pub rate: Option<super::rate::RateLimiter>,
 }
 
 pub struct WorkerPool {
@@ -219,6 +220,9 @@ impl WorkerPool {
                 index,
                 written: *written,
             });
+        }
+        if let Some(rate) = &self.config.rate {
+            rate.acquire(flushed_len, &self.controller).await?;
         }
         Ok(())
     }
