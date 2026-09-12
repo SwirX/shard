@@ -8,8 +8,16 @@ use reqwest::Client;
 use std::collections::BTreeMap;
 use std::path::Path;
 use tokio::io::AsyncWriteExt;
+use tokio::sync::mpsc::Sender;
 
 pub const DEFAULT_HLS_CONNECTIONS: usize = 4;
+
+#[derive(Debug, Clone, Copy)]
+pub struct HlsProgress {
+    pub segments_total: usize,
+    pub segments_done: usize,
+    pub bytes_downloaded: u64,
+}
 
 #[derive(Debug, Clone)]
 pub struct HlsOptions {
@@ -18,6 +26,8 @@ pub struct HlsOptions {
     pub preferred_resolution: Option<(u64, u64)>,
     /// Parallel segment fetches in flight at once.
     pub connections: usize,
+    /// Optional progress sink; each completed segment arrives as one message.
+    pub progress_tx: Option<Sender<HlsProgress>>,
 }
 
 impl Default for HlsOptions {
@@ -25,6 +35,7 @@ impl Default for HlsOptions {
         Self {
             preferred_resolution: None,
             connections: DEFAULT_HLS_CONNECTIONS,
+            progress_tx: None,
         }
     }
 }
@@ -60,7 +71,15 @@ pub async fn download_hls(
         .map(|segment| super::resolve_segment_url(&playlist_url, &segment.uri))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| DownloadError::InvalidArgument(format!("segment url: {err}")))?;
-    match concat_segments(&client, &segment_urls, dest, capability).await {
+    match concat_segments(
+        &client,
+        &segment_urls,
+        dest,
+        capability,
+        options.progress_tx,
+    )
+    .await
+    {
         Ok(totals) => Ok(HlsOutcome {
             dest_path: dest.to_path_buf(),
             segments_downloaded: totals.segments,
@@ -83,6 +102,7 @@ async fn concat_segments(
     segment_urls: &[String],
     dest: &Path,
     capability: usize,
+    progress_tx: Option<Sender<HlsProgress>>,
 ) -> DownloadResult<ConcatTotals> {
     let mut file = tokio::fs::File::create(dest).await?;
     let mut buffered: BTreeMap<usize, Bytes> = BTreeMap::new();
@@ -109,6 +129,15 @@ async fn concat_segments(
         while let Some(ready) = buffered.remove(&next_to_write) {
             file.write_all(&ready).await?;
             next_to_write += 1;
+        }
+        if let Some(tx) = &progress_tx {
+            let _ = tx
+                .send(HlsProgress {
+                    segments_total: segment_urls.len(),
+                    segments_done: segments,
+                    bytes_downloaded: bytes,
+                })
+                .await;
         }
     }
     for trailing in buffered.values() {
@@ -258,6 +287,38 @@ mod tests {
         .await;
         assert!(result.is_err());
         assert!(!dest.exists());
+    }
+
+    #[tokio::test]
+    async fn reports_progress_for_every_completed_segment() {
+        let server = test_server::spawn(vec![
+            ("/prog.m3u8".to_string(), media_fixture().into_bytes()),
+            ("/seg0.bin".to_string(), b"part one-".to_vec()),
+            ("/seg1.bin".to_string(), b"part two-".to_vec()),
+            ("/seg2.bin".to_string(), b"part three".to_vec()),
+        ])
+        .await;
+        let dest = temp_dest("prog.bin");
+        let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel(8);
+        let options = HlsOptions {
+            progress_tx: Some(progress_tx),
+            ..HlsOptions::default()
+        };
+        download_hls(&format!("http://{}/prog.m3u8", server.addr), &dest, options)
+            .await
+            .unwrap();
+        let mut seen = Vec::new();
+        while let Ok(event) = progress_rx.try_recv() {
+            seen.push(event);
+        }
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[2].segments_done, 3);
+        assert_eq!(seen[2].segments_total, 3);
+        assert_eq!(seen[2].bytes_downloaded, 28);
+        assert!(
+            seen.windows(2)
+                .all(|pair| pair[0].segments_done < pair[1].segments_done)
+        );
     }
 
     #[tokio::test]
