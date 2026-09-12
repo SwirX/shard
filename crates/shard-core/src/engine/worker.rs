@@ -157,8 +157,15 @@ impl WorkerPool {
             .header(RANGE, format!("bytes={start}-{end}"))
             .send()
             .await?;
-        if response.status() != http::StatusCode::PARTIAL_CONTENT {
+        let status = response.status();
+        if status == http::StatusCode::OK {
             return Err(DownloadError::RangeUnsupported);
+        }
+        if status != http::StatusCode::PARTIAL_CONTENT {
+            return Err(DownloadError::HttpStatus {
+                status: status.as_u16(),
+                url: self.metadata.final_url.clone(),
+            });
         }
         validate_content_range(response.headers(), start, end, self.metadata.size)?;
 

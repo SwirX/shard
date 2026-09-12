@@ -148,6 +148,37 @@ async fn shared_bucket_bounds_two_parallel_downloads() {
 }
 
 #[tokio::test]
+async fn failing_get_reports_http_status_instead_of_saving_error_page() {
+    let body = deterministic_body(4096, 21);
+    let features = ServerFeatures {
+        ranges: super::test_server::handler::RangesMode::ProbeOnly,
+        get_status: Some(404),
+        ..Default::default()
+    };
+    let server = TestServer::spawn_with(body.clone(), features).await;
+    let dest = scratch_path("http404.bin");
+    let manager = DownloadManager::new().unwrap();
+    let err = manager
+        .download(
+            &DownloadOptions {
+                url: server.url(),
+                dest_path: dest.clone(),
+                connections: 1,
+                chunk_size: 1024,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    let _ = std::fs::remove_file(&dest);
+    assert!(
+        matches!(err, DownloadError::HttpStatus { status: 404, .. }),
+        "expected a 404 http status, got {err:?}"
+    );
+}
+
+#[tokio::test]
 async fn failed_chunk_is_requeued_and_recovers() {
     let body = deterministic_body(256 * 1024, 99);
     let mut drop_once = HashMap::new();
