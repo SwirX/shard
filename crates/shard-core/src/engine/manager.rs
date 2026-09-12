@@ -8,6 +8,7 @@ use crate::engine::manifest::{
 use crate::engine::metadata::{RemoteMetadata, RemoteResolver};
 use crate::engine::planner::{Chunk, ChunkPlan};
 use crate::engine::progress::ProgressEvent;
+use crate::engine::rate::{RateLimiter, choose_stricter};
 use crate::engine::retry::RetryPolicy;
 use crate::engine::verify::Sha256Hasher;
 use crate::engine::worker::{PoolConfig, WorkerPool};
@@ -33,6 +34,14 @@ pub struct DownloadOptions {
     /// When set, the destination is resolved as `<dest_path>/<category>/<name>`
     /// with the category picked from the file extension.
     pub routing: Option<FiletypeRouting>,
+    /// Maximum aggregate transfer rate in bytes per second; zero = unlimited.
+    /// Applies to chunked downloads (range-negotiating servers), which is the
+    /// path every multi-connection transfer takes.
+    pub rate_limit_bytes_per_sec: u64,
+    /// A bucket shared across every concurrent download in this process (for
+    /// example the daemon's global cap). The effective cap for this download
+    /// is whichever of this and its own limit is tighter.
+    pub global_limiter: Option<RateLimiter>,
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +65,8 @@ impl Default for DownloadOptions {
             checkpoint_interval: Duration::from_secs(3),
             resume: true,
             routing: None,
+            rate_limit_bytes_per_sec: 0,
+            global_limiter: None,
         }
     }
 }
@@ -63,6 +74,12 @@ impl Default for DownloadOptions {
 fn retry_policy(options: &DownloadOptions) -> RetryPolicy {
     RetryPolicy::new(options.max_attempts)
         .with_delays(options.retry_base_delay, options.retry_max_delay)
+}
+
+fn pool_rate_limiter(options: &DownloadOptions) -> Option<RateLimiter> {
+    let per_download = (options.rate_limit_bytes_per_sec > 0)
+        .then(|| RateLimiter::new(options.rate_limit_bytes_per_sec));
+    choose_stricter(per_download, options.global_limiter.clone())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,6 +209,7 @@ async fn run_download(
         PoolConfig {
             connections: options.connections,
             retry: retry_policy(&options),
+            rate: pool_rate_limiter(&options),
         },
         progress_tx.clone(),
     );

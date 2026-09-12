@@ -14,6 +14,8 @@ pub enum Request {
         dest: Option<String>,
         #[serde(default)]
         connections: Option<u32>,
+        #[serde(default)]
+        rate_limit: Option<u64>,
     },
     List,
     Status {
@@ -109,11 +111,13 @@ mod tests {
                 url: "https://example.com/f.bin".into(),
                 dest: Some("/tmp/f.bin".into()),
                 connections: Some(8),
+                rate_limit: Some(1024 * 1024),
             },
             Request::Start {
                 url: "https://example.com/g.bin".into(),
                 dest: None,
                 connections: None,
+                rate_limit: None,
             },
             Request::List,
             Request::Status { id: "1a2b".into() },
