@@ -102,6 +102,52 @@ async fn rate_limit_throttles_the_worker_pool() {
 }
 
 #[tokio::test]
+async fn shared_bucket_bounds_two_parallel_downloads() {
+    let body = deterministic_body(512 * 1024, 11);
+    let server_a = TestServer::spawn_with(body.clone(), ServerFeatures::default()).await;
+    let server_b = TestServer::spawn_with(body.clone(), ServerFeatures::default()).await;
+    let dest_a = scratch_path("global-a.bin");
+    let dest_b = scratch_path("global-b.bin");
+    let global = super::rate::RateLimiter::new(256 * 1024);
+    let manager = DownloadManager::new().unwrap();
+    let opts_a = DownloadOptions {
+        url: server_a.url(),
+        dest_path: dest_a.clone(),
+        connections: 2,
+        chunk_size: 64 * 1024,
+        global_limiter: Some(global.clone()),
+        ..Default::default()
+    };
+    let opts_b = DownloadOptions {
+        url: server_b.url(),
+        dest_path: dest_b.clone(),
+        connections: 2,
+        chunk_size: 64 * 1024,
+        global_limiter: Some(global.clone()),
+        ..Default::default()
+    };
+    let started = Instant::now();
+    let (a, b) = tokio::join!(
+        manager.download(&opts_a, None),
+        manager.download(&opts_b, None),
+    );
+    let elapsed = started.elapsed();
+    let a = a.unwrap();
+    let b = b.unwrap();
+    for dest in [dest_a, dest_b] {
+        let on_disk = std::fs::read(&dest).unwrap();
+        let _ = std::fs::remove_file(&dest);
+        assert_eq!(on_disk, body);
+    }
+    assert_eq!(a.sha256, expected_sha256(&body));
+    assert_eq!(b.sha256, expected_sha256(&body));
+    assert!(
+        elapsed.as_secs() >= 3,
+        "1 MiB total at a 256 KiB/s shared cap should sleep about 4s, took {elapsed:?}"
+    );
+}
+
+#[tokio::test]
 async fn failed_chunk_is_requeued_and_recovers() {
     let body = deterministic_body(256 * 1024, 99);
     let mut drop_once = HashMap::new();

@@ -55,6 +55,8 @@ pub struct DownloadSection {
     pub resume: bool,
     #[serde(default = "default_rate_limit")]
     pub rate_limit: u64,
+    #[serde(default = "default_global_rate_limit")]
+    pub global_rate_limit: u64,
     #[serde(default = "default_download_dir")]
     pub download_dir: String,
 }
@@ -70,6 +72,7 @@ impl Default for DownloadSection {
             checkpoint_ms: default_checkpoint_ms(),
             resume: default_resume(),
             rate_limit: default_rate_limit(),
+            global_rate_limit: default_global_rate_limit(),
             download_dir: default_download_dir(),
         }
     }
@@ -133,6 +136,10 @@ fn default_resume() -> bool {
 }
 
 fn default_rate_limit() -> u64 {
+    0
+}
+
+fn default_global_rate_limit() -> u64 {
     0
 }
 
@@ -263,7 +270,7 @@ impl Config {
         Ok(())
     }
 
-    pub fn keys() -> [&'static str; 17] {
+    pub fn keys() -> [&'static str; 18] {
         [
             "color",
             "prefer-eyecandy",
@@ -275,6 +282,7 @@ impl Config {
             "checkpoint_ms",
             "resume",
             "rate_limit",
+            "global_rate_limit",
             "download_dir",
             "filetype.video",
             "filetype.image",
@@ -318,7 +326,9 @@ fn parse_set_value<'a>(
     let (section, field): (Section, &str) = match key {
         "color" | "prefer-eyecandy" => (Section::Style, key),
         "connections" | "chunk_size" | "max_attempts" | "retry_base_ms" | "retry_max_ms"
-        | "checkpoint_ms" | "resume" | "rate_limit" | "download_dir" => (Section::Download, key),
+        | "checkpoint_ms" | "resume" | "rate_limit" | "global_rate_limit" | "download_dir" => {
+            (Section::Download, key)
+        }
         "filetype.video" | "filetype.image" | "filetype.audio" | "filetype.archive"
         | "filetype.document" | "filetype.other" => (
             Section::Filetype,
@@ -341,7 +351,9 @@ fn parse_set_value<'a>(
         "resume" => toml::Value::Boolean(parse_bool(value, field)?),
         "connections" | "chunk_size" | "max_attempts" | "retry_base_ms" | "retry_max_ms"
         | "checkpoint_ms" => toml::Value::Integer(parse_positive(value, field)?),
-        "rate_limit" => toml::Value::Integer(parse_non_negative(value, field)?),
+        "rate_limit" | "global_rate_limit" => {
+            toml::Value::Integer(parse_non_negative(value, field)?)
+        }
         _ => toml::Value::String(value.to_string()),
     };
     Ok((section, field, parsed))
@@ -404,6 +416,7 @@ retry_base_ms = 500
 retry_max_ms = 30000
 checkpoint_ms = 3000
 resume = true
+global_rate_limit = 0 # cap shared by every concurrent download; 0 = unlimited
 rate_limit = 0 # max transfer rate in bytes per second; 0 = unlimited
 download_dir = "~/Downloads" # base dir when -o is omitted; ~ is expanded
 
@@ -475,10 +488,12 @@ mod tests {
         Config::set_at(&path, "chunk_size", "4194304").unwrap();
         Config::set_at(&path, "prefer-eyecandy", "true").unwrap();
         Config::set_at(&path, "rate_limit", "1048576").unwrap();
+        Config::set_at(&path, "global_rate_limit", "524288").unwrap();
         let config = Config::load_from(&path).unwrap();
         assert_eq!(config.download.chunk_size, 4 * 1024 * 1024);
         assert!(config.style.prefer_eyecandy);
         assert_eq!(config.download.rate_limit, 1024 * 1024);
+        assert_eq!(config.download.global_rate_limit, 512 * 1024);
     }
 
     #[test]
@@ -488,8 +503,10 @@ mod tests {
         let path = scratch();
         Config::set_at(&path, "rate_limit", "0").unwrap();
         Config::set_at(&path, "rate_limit", "-1").unwrap_err();
+        Config::set_at(&path, "global_rate_limit", "-1").unwrap_err();
         let config = Config::load_from(&path).unwrap();
         assert_eq!(config.download.rate_limit, 0);
+        assert_eq!(config.download.global_rate_limit, 0);
     }
 
     #[test]

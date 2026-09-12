@@ -3,6 +3,7 @@ use crate::history::{History, HistoryEntry};
 use crate::registry::{Entry, EntryStatus, Registry, data_dir, iso_now, new_id};
 use shard_core::engine::{
     Controller, DownloadManager, DownloadOptions, FiletypeRouting, OutcomeStatus, ProgressEvent,
+    RateLimiter,
 };
 use shard_daemon::{Backend, Daemon};
 use shard_rpc::{DownloadInfo, DownloadStatus, Request, Response};
@@ -76,6 +77,7 @@ struct DaemonState {
     history: Arc<Mutex<History>>,
     controllers: Arc<Mutex<HashMap<String, Controller>>>,
     live_bytes: Arc<Mutex<HashMap<String, (u64, u64)>>>,
+    global_limit: Option<RateLimiter>,
     bus: broadcast::Sender<Vec<DownloadInfo>>,
 }
 
@@ -89,6 +91,8 @@ impl DaemonBackend {
     fn new(manager: DownloadManager, conf: Config) -> anyhow::Result<Self> {
         let history = History::open()?;
         let (bus, _) = broadcast::channel(128);
+        let global_limit = (conf.download.global_rate_limit > 0)
+            .then(|| RateLimiter::new(conf.download.global_rate_limit));
         Ok(Self {
             manager,
             conf,
@@ -97,6 +101,7 @@ impl DaemonBackend {
                 history: Arc::new(Mutex::new(history)),
                 controllers: Arc::new(Mutex::new(HashMap::new())),
                 live_bytes: Arc::new(Mutex::new(HashMap::new())),
+                global_limit,
                 bus,
             },
         })
@@ -122,6 +127,7 @@ impl DaemonBackend {
             resume: self.conf.download.resume,
             routing,
             rate_limit_bytes_per_sec: rate_limit.unwrap_or(self.conf.download.rate_limit),
+            global_limiter: self.state.global_limit.clone(),
         };
         let (progress_tx, mut progress_rx) = mpsc::channel(1024);
         let handle = match self.manager.start(&options, Some(progress_tx)) {

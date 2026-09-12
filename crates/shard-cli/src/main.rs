@@ -1,6 +1,6 @@
 use crate::cli::style::{ColorChoice, Style};
 use clap::{Parser, Subcommand, ValueEnum};
-use shard_core::engine::{DownloadManager, DownloadOptions};
+use shard_core::engine::{DownloadManager, DownloadOptions, RateLimiter};
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -217,6 +217,8 @@ async fn main() -> anyhow::Result<()> {
                 resume: conf.download.resume,
                 routing,
                 rate_limit_bytes_per_sec: limit.unwrap_or(conf.download.rate_limit),
+                global_limiter: (conf.download.global_rate_limit > 0)
+                    .then(|| RateLimiter::new(conf.download.global_rate_limit)),
             };
             run_download_cli(opts, style, None).await?;
         }
@@ -276,6 +278,8 @@ async fn resume_cli(id: &str) -> anyhow::Result<()> {
         resume: true,
         routing: None,
         rate_limit_bytes_per_sec: 0,
+        global_limiter: (conf.download.global_rate_limit > 0)
+            .then(|| RateLimiter::new(conf.download.global_rate_limit)),
     };
     println!(
         "relaunching {} (partial data resumes via sidecar)",
@@ -553,6 +557,8 @@ async fn redo_cli(id_or_url: &str) -> anyhow::Result<()> {
         resume: conf.download.resume,
         routing: None,
         rate_limit_bytes_per_sec: 0,
+        global_limiter: (conf.download.global_rate_limit > 0)
+            .then(|| RateLimiter::new(conf.download.global_rate_limit)),
     };
     run_download_cli(opts, style, Some(row.id.clone())).await
 }

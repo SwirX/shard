@@ -12,10 +12,12 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Instant;
 
+#[derive(Debug)]
 pub struct RateLimiter {
     inner: Arc<RateState>,
 }
 
+#[derive(Debug)]
 struct RateState {
     bytes_per_second: u64,
     anchor: Instant,
@@ -70,6 +72,22 @@ impl RateLimiter {
     }
 }
 
+/// Merges a per-download cap and a shared bucket into the tighter of the two.
+/// Zero caps count as unlimited and fall away; when both are unlimited no
+/// limiter survives. Ties resolve to the per-download limiter.
+pub fn choose_stricter(
+    per_download: Option<RateLimiter>,
+    shared: Option<RateLimiter>,
+) -> Option<RateLimiter> {
+    let mut candidates = [per_download, shared]
+        .into_iter()
+        .flatten()
+        .filter(|limiter| limiter.bytes_per_second() > 0)
+        .collect::<Vec<_>>();
+    candidates.sort_by_key(RateLimiter::bytes_per_second);
+    candidates.into_iter().next()
+}
+
 fn lock_poisoned<T: std::fmt::Debug>(_e: std::sync::PoisonError<T>) -> DownloadError {
     DownloadError::Io(std::io::Error::other("rate limiter lock poisoned"))
 }
@@ -88,6 +106,25 @@ mod tests {
             limiter.acquire(1024, &controller).await.unwrap();
         }
         assert!(started.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn stricter_limiter_wins_merging_caps() {
+        let tight = RateLimiter::new(1024);
+        let loose = RateLimiter::new(2048);
+        let unlimited = RateLimiter::new(0);
+        let composed = choose_stricter(Some(loose.clone()), Some(tight.clone()));
+        assert_eq!(composed.unwrap().bytes_per_second(), 1024);
+        let per_download_wins_ties = choose_stricter(Some(loose.clone()), Some(loose.clone()));
+        assert_eq!(per_download_wins_ties.unwrap().bytes_per_second(), 2048);
+        let unlimited_drops_out = choose_stricter(Some(unlimited.clone()), None);
+        assert!(unlimited_drops_out.is_none());
+        let unlimited_falls_back_to_bounded = choose_stricter(Some(unlimited), Some(loose.clone()));
+        assert_eq!(
+            unlimited_falls_back_to_bounded.unwrap().bytes_per_second(),
+            2048
+        );
+        assert!(choose_stricter(None, None).is_none());
     }
 
     #[tokio::test]
