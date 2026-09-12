@@ -3,14 +3,12 @@
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq)]
-#[allow(dead_code, reason = "wired to the cli in a follow-up commit")]
 pub struct BatchEntry {
     pub address: String,
     pub dest: Option<PathBuf>,
 }
 
 #[derive(Debug, Default)]
-#[allow(dead_code, reason = "wired to the cli in a follow-up commit")]
 pub struct BatchList {
     pub entries: Vec<BatchEntry>,
     pub warnings: Vec<String>,
@@ -20,7 +18,6 @@ pub struct BatchList {
 /// address, optionally followed by `> local/path` to pin the destination file.
 /// Blank lines, `#` comments and CRLF endings are tolerated; malformed lines
 /// are reported as warnings instead of failing the whole list.
-#[allow(dead_code, reason = "wired to the cli in a follow-up commit")]
 pub fn parse(source: &str) -> BatchList {
     let mut list = BatchList::default();
     for (idx, raw) in source.lines().enumerate() {

@@ -94,6 +94,13 @@ enum Command {
         #[arg(long, help = "extra verbose logging for the daemon startup sequence")]
         verbose: bool,
     },
+    Batch {
+        #[arg(
+            value_name = "FILE",
+            help = "batch list: one address per line, `> dest` pins a destination"
+        )]
+        file: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -240,6 +247,71 @@ async fn main() -> anyhow::Result<()> {
             let _ = verbose;
             daemon::run().await?;
         }
+        Command::Batch { file } => batch_cli(&file).await?,
+    }
+    Ok(())
+}
+
+async fn batch_cli(file: &std::path::Path) -> anyhow::Result<()> {
+    let source = std::fs::read_to_string(file)
+        .map_err(|err| anyhow::anyhow!("cannot read {}: {err}", file.display()))?;
+    let list = batch::parse(&source);
+    for warning in &list.warnings {
+        eprintln!("shard: {warning}");
+    }
+    if list.entries.is_empty() {
+        eprintln!("shard: no downloads parsed from {}", file.display());
+        return Ok(());
+    }
+    let conf = config::Config::load()?;
+    let style = resolve_style(None, None)?;
+    let global = (conf.download.global_rate_limit > 0)
+        .then(|| RateLimiter::new(conf.download.global_rate_limit));
+    let mut failed = 0u32;
+    for (idx, entry) in list.entries.iter().enumerate() {
+        let dest_path = match &entry.dest {
+            Some(path) => path.clone(),
+            None => {
+                let base = std::path::PathBuf::from(conf.download.download_dir.clone());
+                base.join(
+                    entry
+                        .address
+                        .trim_end_matches(['/', '?'])
+                        .rsplit('/')
+                        .next()
+                        .filter(|leaf| !leaf.is_empty())
+                        .unwrap_or("download.bin"),
+                )
+            }
+        };
+        let opts = DownloadOptions {
+            url: entry.address.clone(),
+            dest_path: dest_path.clone(),
+            connections: conf.download.connections,
+            chunk_size: conf.download.chunk_size,
+            max_attempts: conf.download.max_attempts,
+            retry_base_delay: Duration::from_millis(conf.download.retry_base_ms),
+            retry_max_delay: Duration::from_millis(conf.download.retry_max_ms),
+            checkpoint_interval: Duration::from_millis(conf.download.checkpoint_ms),
+            resume: conf.download.resume,
+            routing: None,
+            rate_limit_bytes_per_sec: conf.download.rate_limit,
+            global_limiter: global.clone(),
+        };
+        println!(
+            "[{}/{}] {} -> {}",
+            idx + 1,
+            list.entries.len(),
+            entry.address,
+            dest_path.display()
+        );
+        if let Err(err) = run_download_cli(opts, style, None).await {
+            failed += 1;
+            eprintln!("shard: entry {} failed: {err}", idx + 1);
+        }
+    }
+    if failed > 0 {
+        anyhow::bail!("{failed} of {} downloads failed", list.entries.len());
     }
     Ok(())
 }
