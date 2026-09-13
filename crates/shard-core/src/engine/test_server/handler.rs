@@ -27,6 +27,9 @@ pub struct ServerFeatures {
     pub content_disposition: Option<String>,
     pub requests: Arc<std::sync::atomic::AtomicUsize>,
     pub ranges: RangesMode,
+    /// When set, every non-HEAD request answers with this status and an empty
+    /// body, proving how the engine reports a failing GET.
+    pub get_status: Option<u16>,
 }
 
 impl Default for ServerFeatures {
@@ -39,6 +42,7 @@ impl Default for ServerFeatures {
             content_disposition: None,
             requests: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             ranges: RangesMode::Full,
+            get_status: None,
         }
     }
 }
@@ -108,6 +112,15 @@ async fn handle_connection(
         && let Some(delay) = compute_delay(&features.delay, range, body.len())
     {
         tokio::time::sleep(delay).await;
+    }
+
+    if !is_head && let Some(status) = features.get_status {
+        let head = format!(
+            "HTTP/1.1 {status} {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            status_reason(status)
+        );
+        let _ = socket.write_all(head.as_bytes()).await;
+        return;
     }
 
     let head_bytes = build_response_head(
@@ -183,6 +196,14 @@ fn compute_delay(
             let millis = state % (*max_delay_ms).max(1);
             Some(Duration::from_millis(millis))
         }
+    }
+}
+
+fn status_reason(code: u16) -> &'static str {
+    match code {
+        404 => "Not Found",
+        501 => "Not Implemented",
+        _ => "Error",
     }
 }
 
