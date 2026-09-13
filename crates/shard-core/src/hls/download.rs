@@ -2,6 +2,7 @@
 
 use crate::engine::error::{DownloadError, DownloadResult};
 use crate::engine::http::EngineHttp;
+use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
 use bytes::Bytes;
 use futures_util::stream::{self, StreamExt};
 use reqwest::Client;
@@ -65,15 +66,20 @@ pub async fn download_hls(
         ));
     }
     let capability = options.connections.max(1);
-    let segment_urls = playlist
+    let segment_meta = playlist
         .segments
         .iter()
-        .map(|segment| super::resolve_segment_url(&playlist_url, &segment.uri))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| DownloadError::InvalidArgument(format!("segment url: {err}")))?;
+        .map(|segment| {
+            let url = super::resolve_segment_url(&playlist_url, &segment.uri)
+                .map_err(|err| DownloadError::InvalidArgument(format!("segment url: {err}")))?;
+            Ok::<(String, u64), DownloadError>((url, segment.sequence))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let key_material = resolve_key_material(&client, &playlist, &playlist_url).await?;
     match concat_segments(
         &client,
-        &segment_urls,
+        &segment_meta,
+        key_material.as_ref(),
         dest,
         capability,
         options.progress_tx,
@@ -92,6 +98,80 @@ pub async fn download_hls(
     }
 }
 
+/// Key/IV pair governing every segment under `EXT-X-KEY:METHOD=AES-128`.
+#[derive(Clone)]
+struct KeyMaterial {
+    key: [u8; 16],
+    /// IV from the playlist (same for all segments), else per-segment.
+    fixed_iv: Option<[u8; 16]>,
+}
+
+async fn resolve_key_material(
+    client: &Client,
+    playlist: &super::Playlist,
+    playlist_url: &str,
+) -> DownloadResult<Option<KeyMaterial>> {
+    let Some(key) = playlist.keys.last().filter(|key| key.method == "AES-128") else {
+        return Ok(None);
+    };
+    let uri = key
+        .uri
+        .as_deref()
+        .ok_or_else(|| DownloadError::InvalidArgument("AES-128 key without a URI".to_string()))?;
+    let key_url = super::resolve_segment_url(playlist_url, uri)
+        .map_err(|err| DownloadError::InvalidArgument(format!("key url: {err}")))?;
+    let response = client.get(&key_url).send().await?.error_for_status()?;
+    let bytes = response.bytes().await?;
+    let key_bytes = bytes.as_ref().try_into().map_err(|_| {
+        DownloadError::InvalidArgument(format!("AES-128 key is not 16 bytes (got {})", bytes.len()))
+    })?;
+    let fixed_iv = match key.iv.as_deref().map(parse_hex_iv) {
+        Some(Ok(iv)) => Some(iv),
+        Some(Err(_)) => {
+            return Err(DownloadError::InvalidArgument(
+                "AES-128 IV is not a 16-byte hex string".to_string(),
+            ));
+        }
+        None => None,
+    };
+    Ok(Some(KeyMaterial {
+        key: key_bytes,
+        fixed_iv,
+    }))
+}
+
+fn parse_hex_iv(value: &str) -> Result<[u8; 16], ()> {
+    let hex = value.strip_prefix("0x").unwrap_or(value);
+    if hex.len() != 32 {
+        return Err(());
+    }
+    let mut out = [0u8; 16];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|_| ())?;
+    }
+    Ok(out)
+}
+
+/// Default IV per RFC 8216: the segment's media sequence as a 128-bit
+/// big-endian integer.
+fn sequence_iv(sequence: u64) -> [u8; 16] {
+    let mut iv = [0u8; 16];
+    iv[8..].copy_from_slice(&sequence.to_be_bytes());
+    iv
+}
+
+fn decrypt_segment(mut body: Vec<u8>, key: &[u8; 16], iv: &[u8; 16]) -> DownloadResult<Vec<u8>> {
+    type Aes128Cbc = cbc::Decryptor<aes::Aes128>;
+    let decryptor = Aes128Cbc::new_from_slices(key, iv)
+        .map_err(|_| DownloadError::InvalidArgument("invalid AES-128 key or IV".to_string()))?;
+    decryptor
+        .decrypt_padded_mut::<Pkcs7>(&mut body)
+        .map(|plain| plain.to_vec())
+        .map_err(|_| {
+            DownloadError::InvalidArgument("segment failed AES-128 padding validation".to_string())
+        })
+}
+
 struct ConcatTotals {
     segments: usize,
     bytes: u64,
@@ -99,7 +179,8 @@ struct ConcatTotals {
 
 async fn concat_segments(
     client: &Client,
-    segment_urls: &[String],
+    segments: &[(String, u64)],
+    key_material: Option<&KeyMaterial>,
     dest: &Path,
     capability: usize,
     progress_tx: Option<Sender<HlsProgress>>,
@@ -107,23 +188,31 @@ async fn concat_segments(
     let mut file = tokio::fs::File::create(dest).await?;
     let mut buffered: BTreeMap<usize, Bytes> = BTreeMap::new();
     let mut next_to_write = 0usize;
-    let mut segments = 0usize;
+    let mut segments_done = 0usize;
     let mut bytes = 0u64;
 
-    let mut stream = stream::iter(segment_urls.iter().enumerate().map(|(index, url)| {
+    let mut stream = stream::iter(segments.iter().enumerate().map(|(index, (url, sequence))| {
         let url = url.clone();
         let client = client.clone();
+        let key_material = key_material.cloned();
         async move {
             let response = client.get(&url).send().await?.error_for_status()?;
-            let bytes = response.bytes().await?;
-            Ok::<_, DownloadError>((index, bytes))
+            let fetched = response.bytes().await?;
+            let ready = match key_material {
+                Some(material) => {
+                    let iv = material.fixed_iv.unwrap_or(sequence_iv(*sequence));
+                    Bytes::from(decrypt_segment(fetched.to_vec(), &material.key, &iv)?)
+                }
+                None => fetched,
+            };
+            Ok::<_, DownloadError>((index, ready))
         }
     }))
     .buffer_unordered(capability);
 
     while let Some(segment) = stream.next().await {
         let (index, fetched) = segment?;
-        segments += 1;
+        segments_done += 1;
         bytes += fetched.len() as u64;
         buffered.insert(index, fetched);
         while let Some(ready) = buffered.remove(&next_to_write) {
@@ -133,8 +222,8 @@ async fn concat_segments(
         if let Some(tx) = &progress_tx {
             let _ = tx
                 .send(HlsProgress {
-                    segments_total: segment_urls.len(),
-                    segments_done: segments,
+                    segments_total: segments.len(),
+                    segments_done,
                     bytes_downloaded: bytes,
                 })
                 .await;
@@ -144,7 +233,10 @@ async fn concat_segments(
         file.write_all(trailing).await?;
     }
     file.flush().await?;
-    Ok(ConcatTotals { segments, bytes })
+    Ok(ConcatTotals {
+        segments: segments_done,
+        bytes,
+    })
 }
 
 async fn resolve_media_playlist(
@@ -322,6 +414,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn decrypts_segments_under_an_explicit_iv() {
+        let key = *b"0123456789abcdef";
+        let iv = *b"abcdefghijklmnop";
+        let plain: [Vec<u8>; 3] = [b"alpha-".to_vec(), b"beta-".to_vec(), b"gamma".to_vec()];
+        let playlist = concat!(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:3\n",
+            "#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x6162636465666768696a6b6c6d6e6f70\n",
+            "#EXTINF:3.0,\nenc0.bin\n#EXTINF:3.0,\nenc1.bin\n#EXTINF:3.0,\nenc2.bin\n#EXT-X-ENDLIST\n"
+        );
+        let mut routes = vec![
+            ("/enc.m3u8".to_string(), playlist.as_bytes().to_vec()),
+            ("/key.bin".to_string(), key.to_vec()),
+        ];
+        for (index, part) in plain.iter().enumerate() {
+            routes.push((format!("/enc{index}.bin"), aes_cbc_encrypt(part, &key, iv)));
+        }
+        let server = test_server::spawn(routes).await;
+        let dest = temp_dest("enc-explicit.bin");
+        download_hls(
+            &format!("http://{}/enc.m3u8", server.addr),
+            &dest,
+            HlsOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), plain.concat());
+    }
+
+    #[tokio::test]
+    async fn defaults_the_iv_to_the_media_sequence() {
+        let key = *b"fedcba9876543210";
+        let mut playlist = String::from(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:3\n#EXT-X-MEDIA-SEQUENCE:5\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n",
+        );
+        for index in 0..2 {
+            playlist.push_str("#EXTINF:3.0,\n");
+            playlist.push_str(&format!("s{index}.bin\n"));
+        }
+        playlist.push_str("#EXT-X-ENDLIST\n");
+        let mut routes = vec![
+            ("/seq.m3u8".to_string(), playlist.into_bytes()),
+            ("/key.bin".to_string(), key.to_vec()),
+        ];
+        let parts: [&[u8]; 2] = [b"one-", b"two"];
+        for (index, part) in parts.iter().enumerate() {
+            let iv = super::sequence_iv(5 + index as u64);
+            routes.push((format!("/s{index}.bin"), aes_cbc_encrypt(part, &key, iv)));
+        }
+        let server = test_server::spawn(routes).await;
+        let dest = temp_dest("enc-seq.bin");
+        download_hls(
+            &format!("http://{}/seq.m3u8", server.addr),
+            &dest,
+            HlsOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"one-two");
+    }
+
+    #[tokio::test]
     async fn rejects_a_non_playlist_document() {
         let server = test_server::spawn(vec![(
             "/index.html".to_string(),
@@ -346,6 +499,26 @@ mod tests {
     fn master_fixture() -> String {
         "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=240000,RESOLUTION=854x480\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1920x1080\nhigh.m3u8\n"
             .to_string()
+    }
+
+    fn aes_cbc_encrypt(plain: &[u8], key: &[u8; 16], iv: [u8; 16]) -> Vec<u8> {
+        use aes::cipher::{BlockEncrypt, KeyInit};
+        let padding = 16 - (plain.len() % 16);
+        let mut padded = plain.to_vec();
+        padded.extend(std::iter::repeat_n(padding as u8, padding));
+        let cipher = aes::Aes128::new_from_slice(key).unwrap();
+        let mut out = Vec::with_capacity(padded.len());
+        let mut previous = iv;
+        for chunk in padded.chunks_exact(16) {
+            let mut block = [0u8; 16];
+            for (dest, (byte, prev)) in block.iter_mut().zip(chunk.iter().zip(previous.iter())) {
+                *dest = byte ^ prev;
+            }
+            cipher.encrypt_block((&mut block).into());
+            out.extend_from_slice(&block);
+            previous = block;
+        }
+        out
     }
 
     fn temp_dest(name: &str) -> std::path::PathBuf {
