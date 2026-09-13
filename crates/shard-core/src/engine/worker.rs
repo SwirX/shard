@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 pub struct PoolConfig {
     pub connections: usize,
     pub retry: RetryPolicy,
+    pub rate: Option<super::rate::RateLimiter>,
 }
 
 pub struct WorkerPool {
@@ -156,8 +157,15 @@ impl WorkerPool {
             .header(RANGE, format!("bytes={start}-{end}"))
             .send()
             .await?;
-        if response.status() != http::StatusCode::PARTIAL_CONTENT {
+        let status = response.status();
+        if status == http::StatusCode::OK {
             return Err(DownloadError::RangeUnsupported);
+        }
+        if status != http::StatusCode::PARTIAL_CONTENT {
+            return Err(DownloadError::HttpStatus {
+                status: status.as_u16(),
+                url: self.metadata.final_url.clone(),
+            });
         }
         validate_content_range(response.headers(), start, end, self.metadata.size)?;
 
@@ -219,6 +227,9 @@ impl WorkerPool {
                 index,
                 written: *written,
             });
+        }
+        if let Some(rate) = &self.config.rate {
+            rate.acquire(flushed_len, &self.controller).await?;
         }
         Ok(())
     }

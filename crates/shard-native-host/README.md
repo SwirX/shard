@@ -32,13 +32,17 @@ tagged with `"type"` (snake_case). The host accepts these incoming types:
 | type          | fields                                  | daemon reply           |
 | ------------- | --------------------------------------- | ---------------------- |
 | `ping`        | —                                        | `pong`                 |
-| `start`       | `url`, `dest`?, `connections`?          | `started` (id) / error |
+| `start`       | `url`, `dest`?, `connections`?, `rate_limit`? | `started` (id) / error |
 | `list`        | —                                        | `list` (downloads)     |
 | `status`      | `id` (id or url)                        | `status` (download?)   |
 | `pause`       | `id`                                     | `ack` / error          |
 | `resume`      | `id`                                     | `ack` / error          |
 | `cancel`      | `id`                                     | `ack` / error          |
 | `watch`       | —                                        | snapshots (see below)  |
+
+Optional `start` fields are forwarded verbatim; omitted ones fall back to the
+daemon's own `shard.conf`, so an unset `rate_limit` uses the configured cap
+(`0` means unlimited).
 
 Responses use `pong`, `started`, `list`, `status`, `ack` and `error` types.
 An `error` carries `code` and `message`; the host synthesises

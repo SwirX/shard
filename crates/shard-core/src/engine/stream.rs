@@ -64,6 +64,12 @@ async fn attempt_single_stream(
     {
         return Err(super::error::DownloadError::RangeUnsupported);
     }
+    if !response.status().is_success() {
+        return Err(super::error::DownloadError::HttpStatus {
+            status: response.status().as_u16(),
+            url: spec.url.clone(),
+        });
+    }
 
     let mut stream = response.bytes_stream();
     let mut written = 0u64;

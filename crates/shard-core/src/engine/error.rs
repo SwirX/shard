@@ -12,6 +12,8 @@ pub enum DownloadError {
     ResumeRefused(String),
     #[error("remote does not support byte ranges")]
     RangeUnsupported,
+    #[error("http status {status} for {url}")]
+    HttpStatus { status: u16, url: String },
     #[error("{0} chunks failed after exhausting retry attempts")]
     ChunksFailed(usize),
     #[error("download cancelled by user")]
