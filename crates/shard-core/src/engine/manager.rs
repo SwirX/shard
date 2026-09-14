@@ -42,6 +42,12 @@ pub struct DownloadOptions {
     /// example the daemon's global cap). The effective cap for this download
     /// is whichever of this and its own limit is tighter.
     pub global_limiter: Option<RateLimiter>,
+    /// HTTP basic-auth credentials to send on every request of this download.
+    pub auth: Option<crate::engine::http::BasicAuth>,
+    /// Cookies to attach to every request of this download.
+    pub cookies: Vec<crate::engine::http::Cookie>,
+    /// Proxy URL used for all transfers of this download.
+    pub proxy: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +73,9 @@ impl Default for DownloadOptions {
             routing: None,
             rate_limit_bytes_per_sec: 0,
             global_limiter: None,
+            auth: None,
+            cookies: Vec::new(),
+            proxy: None,
         }
     }
 }
