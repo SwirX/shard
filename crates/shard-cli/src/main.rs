@@ -517,6 +517,7 @@ async fn run_download_cli(
             });
             shutdown_tx.send(true).ok();
             drop(socket_task);
+            crate::cli::notify::download_failed(&opts.url, &format!("{err}"));
             return Err(anyhow::anyhow!("{err}"));
         }
     };
@@ -567,6 +568,7 @@ async fn run_download_cli(
     if !outcome.sha256.is_empty() {
         println!("sha256 {}", outcome.sha256);
     }
+    crate::cli::notify::download_finished(&outcome);
     Ok(())
 }
 

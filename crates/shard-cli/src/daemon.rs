@@ -352,20 +352,27 @@ async fn complete_download(
 ) {
     let (status, final_url, size, sha256) = match outcome {
         Ok(outcome) => match outcome.status {
-            OutcomeStatus::Completed => (
-                EntryStatus::Completed,
-                Some(outcome.final_url.clone()),
-                Some(outcome.size),
-                Some(outcome.sha256.clone()),
-            ),
-            OutcomeStatus::Cancelled => (
-                EntryStatus::Cancelled,
+            OutcomeStatus::Completed => {
+                crate::cli::notify::download_finished(&outcome);
+                (
+                    EntryStatus::Completed,
+                    Some(outcome.final_url.clone()),
+                    Some(outcome.size),
+                    Some(outcome.sha256.clone()),
+                )
+            }
+            OutcomeStatus::Cancelled => {
+                crate::cli::notify::download_finished(&outcome);
+                (EntryStatus::Cancelled,
                 Some(outcome.final_url),
                 Some(0),
-                Some(String::new()),
-            ),
+                Some(String::new()))
+            }
         },
-        Err(_) => (EntryStatus::Failed, None, None, None),
+        Err(err) => {
+            crate::cli::notify::download_failed(&entry.url, &err.to_string());
+            (EntryStatus::Failed, None, None, None)
+        }
     };
     let _ = state.registry.update(&entry.id, |entry| {
         entry.status = status;
