@@ -5,6 +5,7 @@ use shard_core::engine::{
     Controller, DownloadManager, DownloadOptions, FiletypeRouting, OutcomeStatus, ProgressEvent,
     RateLimiter,
 };
+use shard_core::engine::http::BasicAuth;
 use shard_daemon::{Backend, Daemon};
 use shard_rpc::{DownloadInfo, DownloadStatus, Request, Response};
 use std::collections::HashMap;
@@ -87,6 +88,26 @@ struct DaemonBackend {
     state: DaemonState,
 }
 
+fn daemon_auth(conf: &Config) -> Option<BasicAuth> {
+    let user = conf.download.auth_user.trim();
+    if user.is_empty() {
+        return None;
+    }
+    Some(BasicAuth {
+        username: user.to_string(),
+        password: conf.download.auth_password.clone(),
+    })
+}
+
+fn non_empty_daemon(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 impl DaemonBackend {
     fn new(manager: DownloadManager, conf: Config) -> anyhow::Result<Self> {
         let history = History::open()?;
@@ -128,6 +149,9 @@ impl DaemonBackend {
             routing,
             rate_limit_bytes_per_sec: rate_limit.unwrap_or(self.conf.download.rate_limit),
             global_limiter: self.state.global_limit.clone(),
+            auth: daemon_auth(&self.conf),
+            cookies: Vec::new(),
+            proxy: non_empty_daemon(&self.conf.download.proxy),
         };
         let (progress_tx, mut progress_rx) = mpsc::channel(1024);
         let handle = match self.manager.start(&options, Some(progress_tx)) {

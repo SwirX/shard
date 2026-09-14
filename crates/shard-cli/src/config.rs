@@ -59,6 +59,12 @@ pub struct DownloadSection {
     pub global_rate_limit: u64,
     #[serde(default = "default_download_dir")]
     pub download_dir: String,
+    #[serde(default)]
+    pub proxy: String,
+    #[serde(default)]
+    pub auth_user: String,
+    #[serde(default)]
+    pub auth_password: String,
 }
 
 impl Default for DownloadSection {
@@ -74,6 +80,9 @@ impl Default for DownloadSection {
             rate_limit: default_rate_limit(),
             global_rate_limit: default_global_rate_limit(),
             download_dir: default_download_dir(),
+            proxy: String::new(),
+            auth_user: String::new(),
+            auth_password: String::new(),
         }
     }
 }
@@ -270,7 +279,7 @@ impl Config {
         Ok(())
     }
 
-    pub fn keys() -> [&'static str; 18] {
+    pub fn keys() -> [&'static str; 21] {
         [
             "color",
             "prefer-eyecandy",
@@ -284,6 +293,9 @@ impl Config {
             "rate_limit",
             "global_rate_limit",
             "download_dir",
+            "proxy",
+            "auth_user",
+            "auth_password",
             "filetype.video",
             "filetype.image",
             "filetype.audio",
@@ -326,9 +338,8 @@ fn parse_set_value<'a>(
     let (section, field): (Section, &str) = match key {
         "color" | "prefer-eyecandy" => (Section::Style, key),
         "connections" | "chunk_size" | "max_attempts" | "retry_base_ms" | "retry_max_ms"
-        | "checkpoint_ms" | "resume" | "rate_limit" | "global_rate_limit" | "download_dir" => {
-            (Section::Download, key)
-        }
+        | "checkpoint_ms" | "resume" | "rate_limit" | "global_rate_limit" | "download_dir"
+        | "proxy" | "auth_user" | "auth_password" => (Section::Download, key),
         "filetype.video" | "filetype.image" | "filetype.audio" | "filetype.archive"
         | "filetype.document" | "filetype.other" => (
             Section::Filetype,
@@ -419,6 +430,9 @@ resume = true
 global_rate_limit = 0 # cap shared by every concurrent download; 0 = unlimited
 rate_limit = 0 # max transfer rate in bytes per second; 0 = unlimited
 download_dir = "~/Downloads" # base dir when -o is omitted; ~ is expanded
+proxy = "" # proxy url, e.g. http://127.0.0.1:8888; empty = direct
+auth_user = "" # basic credentials for protected sources
+auth_password = "" # paired with auth_user; never printed
 
 [filetype]
 video = "Videos"
@@ -549,5 +563,17 @@ mod tests {
         assert_eq!(config.download.download_dir, "/home/me/Shared");
         assert_eq!(config.filetype.video, "Movies");
         assert_eq!(config.filetype.image, "Images");
+    }
+
+    #[test]
+    fn proxy_and_credentials_round_trip() {
+        let path = scratch();
+        Config::set_at(&path, "proxy", "http://127.0.0.1:8888").unwrap();
+        Config::set_at(&path, "auth_user", "alice").unwrap();
+        Config::set_at(&path, "auth_password", "s3cret").unwrap();
+        let config = Config::load_from(&path).unwrap();
+        assert_eq!(config.download.proxy, "http://127.0.0.1:8888");
+        assert_eq!(config.download.auth_user, "alice");
+        assert_eq!(config.download.auth_password, "s3cret");
     }
 }

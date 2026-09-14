@@ -67,6 +67,17 @@ enum Command {
         via_daemon: bool,
         #[arg(long, help = "download inline even if a daemon is running")]
         inline: bool,
+        #[arg(
+            long,
+            help = "proxy url for this download (overrides shard.conf proxy)"
+        )]
+        proxy: Option<String>,
+        #[arg(
+            long,
+            value_name = "USER[:PASS]",
+            help = "basic credentials for this download (overrides shard.conf auth_user/auth_password)"
+        )]
+        auth: Option<String>,
     },
     Config {
         #[command(subcommand)]
@@ -160,6 +171,8 @@ async fn main() -> anyhow::Result<()> {
             color,
             via_daemon,
             inline,
+            proxy,
+            auth,
         } => {
             let url = match url {
                 Some(url) => url,
@@ -227,6 +240,11 @@ async fn main() -> anyhow::Result<()> {
                 rate_limit_bytes_per_sec: limit.unwrap_or(conf.download.rate_limit),
                 global_limiter: (conf.download.global_rate_limit > 0)
                     .then(|| RateLimiter::new(conf.download.global_rate_limit)),
+                auth: resolve_auth(auth.as_deref(), &conf),
+                cookies: Vec::new(),
+                proxy: proxy
+                    .clone()
+                    .or_else(|| non_empty(&conf.download.proxy)),
             };
             run_download_cli(opts, style, None).await?;
         }
@@ -297,6 +315,9 @@ async fn batch_cli(file: &std::path::Path) -> anyhow::Result<()> {
             routing: None,
             rate_limit_bytes_per_sec: conf.download.rate_limit,
             global_limiter: global.clone(),
+            auth: resolve_auth(None, &conf),
+            cookies: Vec::new(),
+            proxy: non_empty(&conf.download.proxy),
         };
         println!(
             "[{}/{}] {} -> {}",
@@ -353,6 +374,9 @@ async fn resume_cli(id: &str) -> anyhow::Result<()> {
         rate_limit_bytes_per_sec: 0,
         global_limiter: (conf.download.global_rate_limit > 0)
             .then(|| RateLimiter::new(conf.download.global_rate_limit)),
+        auth: resolve_auth(None, &conf),
+        cookies: Vec::new(),
+        proxy: non_empty(&conf.download.proxy),
     };
     println!(
         "relaunching {} (partial data resumes via sidecar)",
@@ -632,6 +656,9 @@ async fn redo_cli(id_or_url: &str) -> anyhow::Result<()> {
         rate_limit_bytes_per_sec: 0,
         global_limiter: (conf.download.global_rate_limit > 0)
             .then(|| RateLimiter::new(conf.download.global_rate_limit)),
+        auth: resolve_auth(None, &conf),
+        cookies: Vec::new(),
+        proxy: non_empty(&conf.download.proxy),
     };
     run_download_cli(opts, style, Some(row.id.clone())).await
 }
@@ -672,6 +699,36 @@ fn expand_tilde(path: &str) -> PathBuf {
     };
     let home = std::env::var_os("HOME").unwrap_or_default();
     PathBuf::from(home).join(rest.trim_start_matches(['/', '\\']))
+}
+
+fn resolve_auth(
+    flag: Option<&str>,
+    conf: &config::Config,
+) -> Option<shard_core::engine::http::BasicAuth> {
+    if let Some(value) = flag {
+        let (user, pass) = value.split_once(':').unwrap_or((value, ""));
+        return Some(shard_core::engine::http::BasicAuth {
+            username: user.to_string(),
+            password: pass.to_string(),
+        });
+    }
+    let user = &conf.download.auth_user;
+    if user.is_empty() {
+        return None;
+    }
+    Some(shard_core::engine::http::BasicAuth {
+        username: user.clone(),
+        password: conf.download.auth_password.clone(),
+    })
+}
+
+fn non_empty(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 fn resolve_style(
@@ -725,4 +782,40 @@ fn show_config() -> anyhow::Result<()> {
     println!("  resume = {}", d.resume);
     println!("use `shard config set <key> <value>` to change one setting");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_auth_returns_flag_value() {
+        let conf = config::Config::default();
+        let auth = resolve_auth(Some("alice:hunter2"), &conf).expect("flag provided");
+        assert_eq!(auth.username, "alice");
+        assert_eq!(auth.password, "hunter2");
+    }
+
+    #[test]
+    fn resolve_auth_falls_back_to_config() {
+        let mut conf = config::Config::default();
+        conf.download.auth_user = "bob".into();
+        conf.download.auth_password = "pass123".into();
+        let auth = resolve_auth(None, &conf).expect("config user set");
+        assert_eq!(auth.username, "bob");
+        assert_eq!(auth.password, "pass123");
+    }
+
+    #[test]
+    fn resolve_auth_returns_none_when_empty() {
+        let conf = config::Config::default();
+        assert!(resolve_auth(None, &conf).is_none());
+    }
+
+    #[test]
+    fn non_empty_normalizes_whitespace() {
+        assert_eq!(non_empty("  hello  "), Some("hello".into()));
+        assert_eq!(non_empty(""), None);
+        assert_eq!(non_empty("   "), None);
+    }
 }
