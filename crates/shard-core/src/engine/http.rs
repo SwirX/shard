@@ -146,6 +146,37 @@ mod tests {
         assert_eq!(base64_encode(b"abc"), "YWJj");
     }
 
+    #[tokio::test]
+    async fn client_with_sends_auth_and_cookie_headers() {
+        use crate::engine::test_server::TestServer;
+
+        let server = TestServer::spawn(vec![b'x'; 64]).await;
+        let client = EngineHttp::client_with(
+            Some(&BasicAuth {
+                username: "alice".into(),
+                password: "pw".into(),
+            }),
+            &[Cookie {
+                name: "session".into(),
+                value: "abc123".into(),
+            }],
+            None,
+        )
+        .expect("client builds");
+        let response = client.get(server.url()).send().await.expect("request ok");
+        drop(response);
+
+        // Basic auth round-trips as base64(user:pass); cookie as a single header.
+        assert_eq!(
+            server.last_request_header("authorization").as_deref(),
+            Some("Basic YWxpY2U6cHc=")
+        );
+        assert_eq!(
+            server.last_request_header("cookie").as_deref(),
+            Some("session=abc123")
+        );
+    }
+
     #[test]
     fn client_builds_without_special_options() {
         let client = EngineHttp::client().expect("client builds");

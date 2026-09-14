@@ -30,6 +30,9 @@ pub struct ServerFeatures {
     /// When set, every non-HEAD request answers with this status and an empty
     /// body, proving how the engine reports a failing GET.
     pub get_status: Option<u16>,
+    /// Best-effort capture of the request headers (lowercased name -> value)
+    /// of the most recent connection, for asserting round-tripped headers.
+    pub last_request_headers: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl Default for ServerFeatures {
@@ -43,6 +46,7 @@ impl Default for ServerFeatures {
             requests: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             ranges: RangesMode::Full,
             get_status: None,
+            last_request_headers: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -90,6 +94,17 @@ async fn handle_connection(
     features
         .requests
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    {
+        let mut captured = features.last_request_headers.lock().unwrap();
+        captured.clear();
+        for line in text.lines().skip(1) {
+            if let Some((name, value)) = line.split_once(':') {
+                captured.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+            } else if line.trim().is_empty() {
+                break;
+            }
+        }
+    }
     let header = |name: &str| -> Option<String> {
         text.lines()
             .find(|line| {
