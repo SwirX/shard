@@ -227,6 +227,7 @@ async fn main() -> anyhow::Result<()> {
                 rate_limit_bytes_per_sec: limit.unwrap_or(conf.download.rate_limit),
                 global_limiter: (conf.download.global_rate_limit > 0)
                     .then(|| RateLimiter::new(conf.download.global_rate_limit)),
+                mirrors: Vec::new(),
             };
             run_download_cli(opts, style, None).await?;
         }
@@ -297,6 +298,7 @@ async fn batch_cli(file: &std::path::Path) -> anyhow::Result<()> {
             routing: None,
             rate_limit_bytes_per_sec: conf.download.rate_limit,
             global_limiter: global.clone(),
+            mirrors: Vec::new(),
         };
         println!(
             "[{}/{}] {} -> {}",
@@ -353,6 +355,7 @@ async fn resume_cli(id: &str) -> anyhow::Result<()> {
         rate_limit_bytes_per_sec: 0,
         global_limiter: (conf.download.global_rate_limit > 0)
             .then(|| RateLimiter::new(conf.download.global_rate_limit)),
+        mirrors: Vec::new(),
     };
     println!(
         "relaunching {} (partial data resumes via sidecar)",
@@ -632,6 +635,7 @@ async fn redo_cli(id_or_url: &str) -> anyhow::Result<()> {
         rate_limit_bytes_per_sec: 0,
         global_limiter: (conf.download.global_rate_limit > 0)
             .then(|| RateLimiter::new(conf.download.global_rate_limit)),
+        mirrors: Vec::new(),
     };
     run_download_cli(opts, style, Some(row.id.clone())).await
 }

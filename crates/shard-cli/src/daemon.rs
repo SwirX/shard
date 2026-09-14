@@ -128,6 +128,7 @@ impl DaemonBackend {
             routing,
             rate_limit_bytes_per_sec: rate_limit.unwrap_or(self.conf.download.rate_limit),
             global_limiter: self.state.global_limit.clone(),
+            mirrors: Vec::new(),
         };
         let (progress_tx, mut progress_rx) = mpsc::channel(1024);
         let handle = match self.manager.start(&options, Some(progress_tx)) {
