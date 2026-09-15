@@ -22,6 +22,12 @@ mod registry;
 struct Cli {
     #[command(subcommand)]
     command: Command,
+    #[arg(
+        long,
+        global = true,
+        help = "emit machine-readable json on the list/status commands"
+    )]
+    json: bool,
 }
 
 #[derive(Subcommand)]
@@ -137,6 +143,11 @@ impl From<ColorArg> for ColorChoice {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    run(cli).await
+}
+
+async fn run(cli: Cli) -> anyhow::Result<()> {
+    let json_output = cli.json;
     match cli.command {
         Command::Config { action } => match action {
             ConfigAction::Show => show_config()?,
@@ -230,8 +241,8 @@ async fn main() -> anyhow::Result<()> {
             };
             run_download_cli(opts, style, None).await?;
         }
-        Command::List => list_cli()?,
-        Command::Status { id } => status_cli(id.as_deref())?,
+        Command::List => list_cli(json_output)?,
+        Command::Status { id } => status_cli(id.as_deref(), json_output)?,
         Command::Pause { id } => {
             send_control(&id, crate::cli::control::ControlCommand::Pause)?;
             println!("paused {id}");
@@ -371,34 +382,51 @@ fn send_control(id: &str, command: crate::cli::control::ControlCommand) -> anyho
     Ok(())
 }
 
-fn list_cli() -> anyhow::Result<()> {
+fn list_cli(json_output: bool) -> anyhow::Result<()> {
     let store = registry::Registry::load();
     if store.entries.is_empty() {
         println!("no downloads registered yet");
         return Ok(());
     }
+    let rows: Vec<serde_json::Value> = store
+        .entries
+        .iter()
+        .rev()
+        .map(|entry| {
+            let live = match crate::cli::control::probe(&registry::socket_path(&entry.id)) {
+                Some(reply) => match reply.as_str() {
+                    "cancelled" | "ok" => "off".to_string(),
+                    other => other.to_string(),
+                },
+                None => "-".to_string(),
+            };
+            let dest = entry.final_dest.as_ref().unwrap_or(&entry.dest);
+            serde_json::json!({
+                "id": entry.id,
+                "status": entry.status.to_string(),
+                "live": live,
+                "dest": dest.display().to_string(),
+            })
+        })
+        .collect();
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
     println!("{:<22} {:<11} {:<7} DEST", "ID", "STATUS", "LIVE");
-    for entry in store.entries.iter().rev() {
-        let live = match crate::cli::control::probe(&registry::socket_path(&entry.id)) {
-            Some(reply) => match reply.as_str() {
-                "cancelled" | "ok" => "off".to_string(),
-                other => other.to_string(),
-            },
-            None => "-".to_string(),
-        };
-        let dest = entry.final_dest.as_ref().unwrap_or(&entry.dest);
+    for row in rows {
         println!(
             "{:<22} {:<11} {:<7} {}",
-            entry.id,
-            entry.status,
-            live,
-            dest.display()
+            row["id"].as_str().unwrap_or(""),
+            row["status"].as_str().unwrap_or(""),
+            row["live"].as_str().unwrap_or(""),
+            row["dest"].as_str().unwrap_or("")
         );
     }
     Ok(())
 }
 
-fn status_cli(id: Option<&str>) -> anyhow::Result<()> {
+fn status_cli(id: Option<&str>, json_output: bool) -> anyhow::Result<()> {
     let store = registry::Registry::load();
     let needle = match id {
         Some(id) => id.to_string(),
@@ -421,6 +449,20 @@ fn status_cli(id: Option<&str>) -> anyhow::Result<()> {
         Some(reply) => format!("running ({reply})"),
         None => "not running".to_string(),
     };
+    if json_output {
+        let value = serde_json::json!({
+            "id": entry.id,
+            "url": entry.url,
+            "dest": entry.final_dest.as_ref().unwrap_or(&entry.dest).display().to_string(),
+            "status": entry.status.to_string(),
+            "live": live,
+            "pid": entry.pid,
+            "started_at": entry.started_at,
+            "updated_at": entry.updated_at,
+        });
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
     println!("id:       {}", entry.id);
     println!("url:      {}", entry.url);
     println!(
