@@ -628,6 +628,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn falls_back_to_a_mirror_when_the_primary_serves_an_http_error() {
+        let body = deterministic_body(256 * 1024, 31337);
+        let mirror = TestServer::spawn(body.clone()).await;
+        // The primary answers every request with 500; the transfer itself
+        // does not fail so the mirror must take over the whole run.
+        let features = handler::ServerFeatures {
+            get_status: Some(500),
+            ..handler::ServerFeatures::default()
+        };
+        let broken = TestServer::spawn_with(body.clone(), features).await;
+
+        let dest = std::env::temp_dir().join("shard-mirror-failover-http.bin");
+        let manager = DownloadManager::new().unwrap();
+        let outcome = manager
+            .download(
+                &DownloadOptions {
+                    url: broken.url(),
+                    dest_path: dest.clone(),
+                    chunk_size: 128 * 1024,
+                    connections: 2,
+                    max_attempts: 2,
+                    mirrors: vec![mirror.url()],
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.status, OutcomeStatus::Completed);
+        assert_eq!(outcome.final_url, mirror.url());
+        let on_disk = std::fs::read(&dest).unwrap();
+        assert_eq!(on_disk, body);
+        let _ = std::fs::remove_file(&dest);
+    }
+
+    #[tokio::test]
     async fn directory_output_resolves_filename_from_content_disposition() {
         let body = deterministic_body(2 * 1024 * 1024, 4242);
         let features = handler::ServerFeatures {
