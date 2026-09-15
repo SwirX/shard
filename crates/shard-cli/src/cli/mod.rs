@@ -1,4 +1,5 @@
 pub mod control;
+pub mod format;
 pub mod keys;
 pub mod lines;
 pub mod notify;

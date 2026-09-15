@@ -388,40 +388,19 @@ fn list_cli(json_output: bool) -> anyhow::Result<()> {
         println!("no downloads registered yet");
         return Ok(());
     }
-    let rows: Vec<serde_json::Value> = store
+    let rows: Vec<crate::cli::format::RegistryRow> = store
         .entries
         .iter()
         .rev()
-        .map(|entry| {
-            let live = match crate::cli::control::probe(&registry::socket_path(&entry.id)) {
-                Some(reply) => match reply.as_str() {
-                    "cancelled" | "ok" => "off".to_string(),
-                    other => other.to_string(),
-                },
-                None => "-".to_string(),
-            };
-            let dest = entry.final_dest.as_ref().unwrap_or(&entry.dest);
-            serde_json::json!({
-                "id": entry.id,
-                "status": entry.status.to_string(),
-                "live": live,
-                "dest": dest.display().to_string(),
-            })
-        })
+        .map(crate::cli::format::registry_row)
         .collect();
     if json_output {
-        println!("{}", serde_json::to_string_pretty(&rows)?);
+        crate::cli::format::print_json(&rows)?;
         return Ok(());
     }
     println!("{:<22} {:<11} {:<7} DEST", "ID", "STATUS", "LIVE");
     for row in rows {
-        println!(
-            "{:<22} {:<11} {:<7} {}",
-            row["id"].as_str().unwrap_or(""),
-            row["status"].as_str().unwrap_or(""),
-            row["live"].as_str().unwrap_or(""),
-            row["dest"].as_str().unwrap_or("")
-        );
+        println!("{:<22} {:<11} {:<7} {}", row.id, row.status, row.live, row.dest);
     }
     Ok(())
 }
@@ -444,23 +423,8 @@ fn status_cli(id: Option<&str>, json_output: bool) -> anyhow::Result<()> {
     let entry = store
         .by_id_or_url(&needle)
         .ok_or_else(|| anyhow::anyhow!("no download matches {needle:?}"))?;
-    let socket = registry::socket_path(&entry.id);
-    let live = match crate::cli::control::probe(&socket) {
-        Some(reply) => format!("running ({reply})"),
-        None => "not running".to_string(),
-    };
     if json_output {
-        let value = serde_json::json!({
-            "id": entry.id,
-            "url": entry.url,
-            "dest": entry.final_dest.as_ref().unwrap_or(&entry.dest).display().to_string(),
-            "status": entry.status.to_string(),
-            "live": live,
-            "pid": entry.pid,
-            "started_at": entry.started_at,
-            "updated_at": entry.updated_at,
-        });
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        crate::cli::format::print_json(&crate::cli::format::status_view(entry))?;
         return Ok(());
     }
     println!("id:       {}", entry.id);
@@ -469,6 +433,10 @@ fn status_cli(id: Option<&str>, json_output: bool) -> anyhow::Result<()> {
         "dest:     {}",
         entry.final_dest.as_ref().unwrap_or(&entry.dest).display()
     );
+    let live = match crate::cli::control::probe(&registry::socket_path(&entry.id)) {
+        Some(reply) => format!("running ({reply})"),
+        None => "not running".to_string(),
+    };
     println!("status:   {} ({live})", entry.status);
     println!("pid:      {}", entry.pid);
     println!("started:  {}", entry.started_at);
