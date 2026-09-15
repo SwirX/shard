@@ -9,6 +9,7 @@ pub mod metadata;
 pub mod planner;
 pub mod progress;
 pub mod rate;
+pub mod resolution;
 pub mod retry;
 pub mod sockets;
 pub mod stream;
