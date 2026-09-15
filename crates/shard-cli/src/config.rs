@@ -430,9 +430,9 @@ resume = true
 global_rate_limit = 0 # cap shared by every concurrent download; 0 = unlimited
 rate_limit = 0 # max transfer rate in bytes per second; 0 = unlimited
 download_dir = "~/Downloads" # base dir when -o is omitted; ~ is expanded
-proxy = "" # proxy url, e.g. http://127.0.0.1:8888; empty = direct
-auth_user = "" # basic credentials for protected sources
-auth_password = "" # paired with auth_user; never printed
+proxy = "" # proxy url or "protocol://user:pass@host:port"; empty = direct
+auth_user = "" # basic credentials for protected sources; also settable per-run
+auth_password = "" # paired with auth_user; --auth user:pass overrides both
 
 [filetype]
 video = "Videos"
