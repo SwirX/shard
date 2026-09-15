@@ -58,6 +58,14 @@ pub struct FiletypeRouting {
     pub other: String,
 }
 
+impl DownloadOptions {
+    /// True when this download carries auth, cookies or a proxy, demanding its
+    /// own dedicated client instead of the download manager's shared one.
+    pub fn has_http_extras(&self) -> bool {
+        self.auth.is_some() || !self.cookies.is_empty() || self.proxy.is_some()
+    }
+}
+
 impl Default for DownloadOptions {
     fn default() -> Self {
         Self {
@@ -141,9 +149,17 @@ impl DownloadManager {
         progress_tx: Option<mpsc::Sender<ProgressEvent>>,
     ) -> DownloadResult<DownloadHandle> {
         let controller = Controller::default();
-        let client = self.client.clone();
-        let resolver = RemoteResolver::with_client(client.clone());
         let options = options.clone();
+        let client = if options.has_http_extras() {
+            EngineHttp::client_with(
+                options.auth.as_ref(),
+                &options.cookies,
+                options.proxy.as_deref(),
+            )?
+        } else {
+            self.client.clone()
+        };
+        let resolver = RemoteResolver::with_client(client.clone());
         let runtime_controller = controller.clone();
         let task = tokio::spawn(async move {
             run_download(client, resolver, options, runtime_controller, progress_tx).await
@@ -559,6 +575,48 @@ mod tests {
         assert_eq!(on_disk, body);
         assert_eq!(outcome.size, body.len() as u64);
         assert_eq!(outcome.sha256, expected_sha256(&body));
+        let _ = std::fs::remove_file(&dest);
+    }
+
+    #[tokio::test]
+    async fn download_with_auth_round_trips_credentials() {
+        let body = deterministic_body(128 * 1024, 7);
+        let server = TestServer::spawn(body.clone()).await;
+
+        let dest = std::env::temp_dir().join("shard-auth-roundtrip.bin");
+        let manager = DownloadManager::new().unwrap();
+        let outcome = manager
+            .download(
+                &DownloadOptions {
+                    url: server.url(),
+                    dest_path: dest.clone(),
+                    chunk_size: 1024 * 1024,
+                    connections: 4,
+                    max_attempts: 2,
+                    auth: Some(crate::engine::http::BasicAuth {
+                        username: "alice".into(),
+                        password: "secret".into(),
+                    }),
+                    cookies: vec![crate::engine::http::Cookie {
+                        name: "session".into(),
+                        value: "tok-1".into(),
+                    }],
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.size, body.len() as u64);
+        assert_eq!(
+            server.last_request_header("authorization").as_deref(),
+            Some("Basic YWxpY2U6c2VjcmV0")
+        );
+        assert_eq!(
+            server.last_request_header("cookie").as_deref(),
+            Some("session=tok-1")
+        );
         let _ = std::fs::remove_file(&dest);
     }
 
