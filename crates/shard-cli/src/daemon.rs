@@ -152,6 +152,7 @@ impl DaemonBackend {
             auth: daemon_auth(&self.conf),
             cookies: Vec::new(),
             proxy: non_empty_daemon(&self.conf.download.proxy),
+            mirrors: self.conf.download.mirrors.clone(),
         };
         let (progress_tx, mut progress_rx) = mpsc::channel(1024);
         let handle = match self.manager.start(&options, Some(progress_tx)) {

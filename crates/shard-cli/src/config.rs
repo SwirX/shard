@@ -58,13 +58,15 @@ pub struct DownloadSection {
     #[serde(default = "default_global_rate_limit")]
     pub global_rate_limit: u64,
     #[serde(default = "default_download_dir")]
-    pub download_dir: String,
+pub download_dir: String,
     #[serde(default)]
     pub proxy: String,
     #[serde(default)]
     pub auth_user: String,
     #[serde(default)]
     pub auth_password: String,
+    #[serde(default)]
+    pub mirrors: Vec<String>,
 }
 
 impl Default for DownloadSection {
@@ -83,6 +85,7 @@ impl Default for DownloadSection {
             proxy: String::new(),
             auth_user: String::new(),
             auth_password: String::new(),
+            mirrors: Vec::new(),
         }
     }
 }
@@ -279,7 +282,7 @@ impl Config {
         Ok(())
     }
 
-    pub fn keys() -> [&'static str; 21] {
+pub fn keys() -> [&'static str; 22] {
         [
             "color",
             "prefer-eyecandy",
@@ -296,6 +299,7 @@ impl Config {
             "proxy",
             "auth_user",
             "auth_password",
+            "mirrors",
             "filetype.video",
             "filetype.image",
             "filetype.audio",
@@ -339,7 +343,9 @@ fn parse_set_value<'a>(
         "color" | "prefer-eyecandy" => (Section::Style, key),
         "connections" | "chunk_size" | "max_attempts" | "retry_base_ms" | "retry_max_ms"
         | "checkpoint_ms" | "resume" | "rate_limit" | "global_rate_limit" | "download_dir"
-        | "proxy" | "auth_user" | "auth_password" => (Section::Download, key),
+| "proxy" | "auth_user" | "auth_password" | "mirrors" => {
+            (Section::Download, key)
+        }
         "filetype.video" | "filetype.image" | "filetype.audio" | "filetype.archive"
         | "filetype.document" | "filetype.other" => (
             Section::Filetype,
@@ -360,6 +366,15 @@ fn parse_set_value<'a>(
         )?,
         "prefer-eyecandy" => toml::Value::Boolean(parse_bool(value, field)?),
         "resume" => toml::Value::Boolean(parse_bool(value, field)?),
+        "mirrors" => {
+            let urls = value
+                .split(',')
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+                .map(|url| toml::Value::String(url.to_string()))
+                .collect::<Vec<_>>();
+            toml::Value::Array(urls)
+        }
         "connections" | "chunk_size" | "max_attempts" | "retry_base_ms" | "retry_max_ms"
         | "checkpoint_ms" => toml::Value::Integer(parse_positive(value, field)?),
         "rate_limit" | "global_rate_limit" => {
@@ -433,6 +448,7 @@ download_dir = "~/Downloads" # base dir when -o is omitted; ~ is expanded
 proxy = "" # proxy url or "protocol://user:pass@host:port"; empty = direct
 auth_user = "" # basic credentials for protected sources; also settable per-run
 auth_password = "" # paired with auth_user; --auth user:pass overrides both
+mirrors = [] # alternate urls tried in order when the primary transfer fails
 
 [filetype]
 video = "Videos"
@@ -575,5 +591,24 @@ mod tests {
         assert_eq!(config.download.proxy, "http://127.0.0.1:8888");
         assert_eq!(config.download.auth_user, "alice");
         assert_eq!(config.download.auth_password, "s3cret");
+    }
+
+    #[test]
+    fn mirrors_setting_round_trips_as_an_array() {
+        let path = scratch();
+        Config::set_at(
+            &path,
+            "mirrors",
+            "https://mirror-a.example/file.bin, https://mirror-b.example/file.bin",
+        )
+        .unwrap();
+        let config = Config::load_from(&path).unwrap();
+        assert_eq!(
+            config.download.mirrors,
+            vec![
+                "https://mirror-a.example/file.bin".to_string(),
+                "https://mirror-b.example/file.bin".to_string(),
+            ]
+        );
     }
 }

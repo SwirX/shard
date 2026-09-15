@@ -48,6 +48,9 @@ pub struct DownloadOptions {
     pub cookies: Vec<crate::engine::http::Cookie>,
     /// Proxy URL used for all transfers of this download.
     pub proxy: Option<String>,
+    /// Alternate URLs serving the same file, tried in order when resolution
+    /// or the transfer of the primary url fails hard.
+    pub mirrors: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -81,9 +84,10 @@ impl Default for DownloadOptions {
             routing: None,
             rate_limit_bytes_per_sec: 0,
             global_limiter: None,
-            auth: None,
+auth: None,
             cookies: Vec::new(),
             proxy: None,
+            mirrors: Vec::new(),
         }
     }
 }
@@ -183,8 +187,42 @@ async fn run_download(
     controller: Controller,
     progress_tx: Option<mpsc::Sender<ProgressEvent>>,
 ) -> DownloadResult<DownloadOutcome> {
-    let remote = Arc::new(resolver.resolve(&options.url).await?);
-    let dest_path = resolve_destination(&options, &remote);
+    let mut last_err = None;
+    for url in std::iter::once(&options.url).chain(options.mirrors.iter()) {
+        match run_download_one(
+            client.clone(),
+            &resolver,
+            &options,
+            &controller,
+            &progress_tx,
+            url,
+        )
+        .await
+        {
+            Ok(outcome) => return Ok(outcome),
+            Err(err) if options.mirrors.is_empty() => return Err(err),
+            Err(DownloadError::Canceled) => {
+                return Err(DownloadError::Canceled);
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| DownloadError::InvalidArgument(format!(
+        "no mirror produced a usable source for {}",
+        options.url
+    ))))
+}
+
+async fn run_download_one(
+    client: HttpClient,
+    resolver: &RemoteResolver,
+    options: &DownloadOptions,
+    controller: &Controller,
+    progress_tx: &Option<mpsc::Sender<ProgressEvent>>,
+    url: &str,
+) -> DownloadResult<DownloadOutcome> {
+    let remote = Arc::new(resolver.resolve(url).await?);
+    let dest_path = resolve_destination(options, &remote);
     let stream_client = client.clone();
 
     if !remote.accepts_ranges {
@@ -195,17 +233,17 @@ async fn run_download(
             writer,
             &remote,
             &dest_path,
-            &options,
-            &controller,
-            &progress_tx,
+            options,
+            controller,
+            progress_tx,
         )
         .await;
     }
 
-    let resumed = prepare_resume(&options, &remote, &dest_path)?;
+    let resumed = prepare_resume(options, &remote, &dest_path)?;
 
-    let (plan, effective_chunk_size) = build_plan(&options, &remote, &dest_path, resumed.as_ref());
-    if let Some(tx) = &progress_tx {
+    let (plan, effective_chunk_size) = build_plan(options, &remote, &dest_path, resumed.as_ref());
+    if let Some(tx) = progress_tx {
         let _ = tx.try_send(ProgressEvent::Start {
             total: remote.size,
             chunk_size: effective_chunk_size,
@@ -217,7 +255,7 @@ async fn run_download(
     let writer = Arc::new(open_writer(&dest_path, resumed.is_some())?);
     writer.preallocate(remote.size)?;
 
-    let template = manifest_template(&options, &remote, &dest_path, effective_chunk_size);
+    let template = manifest_template(options, &remote, &dest_path, effective_chunk_size);
     let checkpoint = CheckpointGuard::spawn(
         &dest_path,
         template,
@@ -233,8 +271,8 @@ async fn run_download(
         controller.clone(),
         PoolConfig {
             connections: options.connections,
-            retry: retry_policy(&options),
-            rate: pool_rate_limiter(&options),
+            retry: retry_policy(options),
+            rate: pool_rate_limiter(options),
         },
         progress_tx.clone(),
     );
@@ -272,9 +310,9 @@ async fn run_download(
                 writer,
                 &remote,
                 &dest_path,
-                &options,
-                &controller,
-                &progress_tx,
+                options,
+                controller,
+                progress_tx,
             )
             .await
         }
@@ -617,6 +655,79 @@ mod tests {
             server.last_request_header("cookie").as_deref(),
             Some("session=tok-1")
         );
+        let _ = std::fs::remove_file(&dest);
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_a_mirror_when_the_primary_url_is_dead() {
+        let body = deterministic_body(512 * 1024, 777);
+        let mirror = TestServer::spawn(body.clone()).await;
+
+        // A primary we can be sure refuses connections: a socket that was
+        // bound to an ephemeral port and immediately closed.
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_url = format!("http://{}/file.bin", dead.local_addr().unwrap());
+        drop(dead);
+
+        let dest = std::env::temp_dir().join("shard-mirror-failover.bin");
+        let manager = DownloadManager::new().unwrap();
+        let outcome = manager
+            .download(
+                &DownloadOptions {
+                    url: dead_url,
+                    dest_path: dest.clone(),
+                    chunk_size: 256 * 1024,
+                    connections: 4,
+                    max_attempts: 2,
+                    mirrors: vec![mirror.url()],
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.status, OutcomeStatus::Completed);
+        assert_eq!(outcome.final_url, mirror.url());
+        let on_disk = std::fs::read(&dest).unwrap();
+        assert_eq!(on_disk, body);
+        let _ = std::fs::remove_file(&dest);
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_a_mirror_when_the_primary_serves_an_http_error() {
+        let body = deterministic_body(256 * 1024, 31337);
+        let mirror = TestServer::spawn(body.clone()).await;
+        // The primary answers every request with 500; the transfer itself
+        // does not fail so the mirror must take over the whole run.
+        let features = handler::ServerFeatures {
+            get_status: Some(500),
+            ..handler::ServerFeatures::default()
+        };
+        let broken = TestServer::spawn_with(body.clone(), features).await;
+
+        let dest = std::env::temp_dir().join("shard-mirror-failover-http.bin");
+        let manager = DownloadManager::new().unwrap();
+        let outcome = manager
+            .download(
+                &DownloadOptions {
+                    url: broken.url(),
+                    dest_path: dest.clone(),
+                    chunk_size: 128 * 1024,
+                    connections: 2,
+                    max_attempts: 2,
+                    mirrors: vec![mirror.url()],
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.status, OutcomeStatus::Completed);
+        assert_eq!(outcome.final_url, mirror.url());
+        let on_disk = std::fs::read(&dest).unwrap();
+        assert_eq!(on_disk, body);
         let _ = std::fs::remove_file(&dest);
     }
 

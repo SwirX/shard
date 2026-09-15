@@ -78,6 +78,12 @@ enum Command {
             help = "basic credentials for this download (overrides shard.conf auth_user/auth_password)"
         )]
         auth: Option<String>,
+        #[arg(
+            long = "mirror",
+            value_name = "URL",
+            help = "alternate url tried when the primary transfer fails; repeatable"
+        )]
+        mirrors: Vec<String>,
     },
     Config {
         #[command(subcommand)]
@@ -173,6 +179,7 @@ async fn main() -> anyhow::Result<()> {
             inline,
             proxy,
             auth,
+            mirrors: mirror_flags,
         } => {
             let url = match url {
                 Some(url) => url,
@@ -226,6 +233,8 @@ async fn main() -> anyhow::Result<()> {
                     }),
                 )
             };
+            let mut mirrors = conf.download.mirrors.clone();
+            mirrors.extend(mirror_flags.iter().cloned());
             let opts = DownloadOptions {
                 url,
                 dest_path,
@@ -240,11 +249,12 @@ async fn main() -> anyhow::Result<()> {
                 rate_limit_bytes_per_sec: limit.unwrap_or(conf.download.rate_limit),
                 global_limiter: (conf.download.global_rate_limit > 0)
                     .then(|| RateLimiter::new(conf.download.global_rate_limit)),
-                auth: resolve_auth(auth.as_deref(), &conf),
+auth: resolve_auth(auth.as_deref(), &conf),
                 cookies: Vec::new(),
                 proxy: proxy
                     .clone()
                     .or_else(|| non_empty(&conf.download.proxy)),
+                mirrors,
             };
             run_download_cli(opts, style, None).await?;
         }
@@ -318,6 +328,7 @@ async fn batch_cli(file: &std::path::Path) -> anyhow::Result<()> {
             auth: resolve_auth(None, &conf),
             cookies: Vec::new(),
             proxy: non_empty(&conf.download.proxy),
+            mirrors: conf.download.mirrors.clone(),
         };
         println!(
             "[{}/{}] {} -> {}",
@@ -374,9 +385,10 @@ async fn resume_cli(id: &str) -> anyhow::Result<()> {
         rate_limit_bytes_per_sec: 0,
         global_limiter: (conf.download.global_rate_limit > 0)
             .then(|| RateLimiter::new(conf.download.global_rate_limit)),
-        auth: resolve_auth(None, &conf),
+auth: resolve_auth(None, &conf),
         cookies: Vec::new(),
         proxy: non_empty(&conf.download.proxy),
+        mirrors: conf.download.mirrors.clone(),
     };
     println!(
         "relaunching {} (partial data resumes via sidecar)",
@@ -659,6 +671,7 @@ async fn redo_cli(id_or_url: &str) -> anyhow::Result<()> {
         auth: resolve_auth(None, &conf),
         cookies: Vec::new(),
         proxy: non_empty(&conf.download.proxy),
+        mirrors: conf.download.mirrors.clone(),
     };
     run_download_cli(opts, style, Some(row.id.clone())).await
 }
