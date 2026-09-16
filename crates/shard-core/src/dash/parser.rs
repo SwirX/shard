@@ -24,7 +24,7 @@ impl std::error::Error for ParseError {}
 
 /// A parsed Media Presentation Description.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Manifest {
+pub struct DashManifest {
     /// Base URL declared by the manifest, when a `<BaseURL>` element is present.
     pub base_url: Option<String>,
     pub periods: Vec<Period>,
@@ -70,10 +70,10 @@ pub struct SegmentTemplate {
     pub start_number: u64,
 }
 
-pub fn parse(input: &str) -> Result<Manifest, ParseError> {
+pub fn parse(input: &str) -> Result<DashManifest, ParseError> {
     let mut reader = Reader::from_str(input);
     reader.config_mut().trim_text(true);
-    let mut manifest: Option<Manifest> = None;
+    let mut manifest: Option<DashManifest> = None;
     let mut periods = Vec::new();
     let mut current_period: Option<Period> = None;
     let mut current_adaptation: Option<AdaptationSet> = None;
@@ -85,7 +85,7 @@ pub fn parse(input: &str) -> Result<Manifest, ParseError> {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => match e.local_name().as_ref() {
                 b"MPD" => {
-                    manifest = Some(Manifest {
+                    manifest = Some(DashManifest {
                         base_url: None,
                         periods: Vec::new(),
                     });
@@ -230,7 +230,7 @@ impl AdaptationSet {
     /// resolve its segment urls through the manifest.
     pub fn pick_for_resolution(
         &self,
-        manifest: &Manifest,
+        manifest: &DashManifest,
         period: &Period,
         target_height: u64,
     ) -> Result<Representation, ParseError> {
@@ -242,7 +242,7 @@ impl AdaptationSet {
     }
 }
 
-impl Manifest {
+impl DashManifest {
     /// Best-fit stream for a target height across the first period, returning
     /// the picked representation and its resolved segment urls. Falls back to
     /// the default target height of 720 when the caller has no preference.

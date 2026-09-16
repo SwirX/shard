@@ -2,4 +2,4 @@
 
 pub mod parser;
 
-pub use parser::{AdaptationSet, Manifest, ParseError, Period, Representation, parse};
+pub use parser::{AdaptationSet, DashManifest, ParseError, Period, Representation, parse};
