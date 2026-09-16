@@ -19,3 +19,4 @@ sha2 = "0.10"
 thiserror = "2"
 aes = { workspace = true }
 cbc = { workspace = true }
+quick-xml = { workspace = true }
