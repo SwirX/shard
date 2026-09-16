@@ -177,7 +177,26 @@ pub fn parse(input: &str) -> Result<Manifest, ParseError> {
     }
 }
 
+/// Default viewport height assumed when the caller has no resolution preference.
+pub const DEFAULT_TARGET_HEIGHT: u64 = 720;
+
 impl AdaptationSet {
+    /// True when this set carries a video stream (by content type, mime type,
+    /// or codecs hint); non-video sets (audio, subtitles) are skipped first.
+    pub fn is_video(&self) -> bool {
+        self.content_type
+            .as_deref()
+            .is_some_and(|t| t == "video" || t.contains("video"))
+            || self
+                .mime_type
+                .as_deref()
+                .is_some_and(|m| m.starts_with("video/"))
+            || self
+                .representations
+                .iter()
+                .any(|r| r.codecs.as_deref().is_some_and(|c| c.starts_with("avc")))
+    }
+
     /// Best-fit representation for a target viewport height: the tallest
     /// rendition at or below `target_height`, or the shortest one when all
     /// renditions are taller than the target. Representations without a height
@@ -224,6 +243,30 @@ impl AdaptationSet {
 }
 
 impl Manifest {
+    /// Best-fit stream for a target height across the first period, returning
+    /// the picked representation and its resolved segment urls. Falls back to
+    /// the default target height of 720 when the caller has no preference.
+    pub fn select_stream(
+        &self,
+        target_height: Option<u64>,
+    ) -> Result<(Representation, Vec<String>), ParseError> {
+        let period = self
+            .periods
+            .first()
+            .ok_or_else(|| ParseError("manifest has no periods".to_string()))?;
+        let set = period
+            .adaptation_sets
+            .iter()
+            .find(|set| set.is_video())
+            .or_else(|| period.adaptation_sets.first())
+            .ok_or_else(|| ParseError("period has no adaptation sets".to_string()))?;
+        let representation = set
+            .best_for_resolution(target_height.unwrap_or(DEFAULT_TARGET_HEIGHT))
+            .ok_or_else(|| ParseError("adaptation set has no representations".to_string()))?;
+        let urls = self.segment_urls(period, representation)?;
+        Ok((representation.clone(), urls))
+    }
+
     /// Full URLs of the named segment of `representation` under `period`,
     /// resolved against the manifest base URL. Uses the representation's
     /// `$Number$` or `$Time$` template, whichever it declares.
@@ -550,5 +593,35 @@ mod tests {
         let set = &period.adaptation_sets[0];
         let best = set.best_for_resolution(720).expect("picked by bandwidth");
         assert_eq!(best.id.as_deref(), Some("a1"));
+    }
+
+    #[test]
+    fn selects_stream_by_height_with_segment_urls() {
+        let mpd = r#"<MPD>
+          <BaseURL>http://cdn.example.com/vod/</BaseURL>
+          <Period duration="PT60S">
+            <AdaptationSet contentType="audio">
+              <Representation id="a0" bandwidth="64">
+                <SegmentTemplate timescale="1" duration="10" startNumber="1" media="a-$Number$.m4s" />
+              </Representation>
+            </AdaptationSet>
+            <AdaptationSet contentType="video">
+              <Representation id="v0" bandwidth="100" width="320" height="180">
+                <SegmentTemplate timescale="1" duration="10" startNumber="1" media="seg-$Number$.m4s" />
+              </Representation>
+              <Representation id="v1" bandwidth="1500" width="1920" height="1080">
+                <SegmentTemplate timescale="1" duration="10" startNumber="1" media="seg-$Number$.m4s" />
+              </Representation>
+            </AdaptationSet>
+          </Period>
+        </MPD>"#;
+        let manifest = parse(mpd).expect("valid mpd");
+        let (representation, urls) = manifest.select_stream(Some(720)).expect("select");
+        assert_eq!(representation.id.as_deref(), Some("v0"));
+        assert_eq!(urls.len(), 6);
+        assert_eq!(urls[0], "http://cdn.example.com/vod/seg-1.m4s");
+        // No preference: the 720 default still prefers the video set.
+        let (representation, _) = manifest.select_stream(None).expect("select default");
+        assert_eq!(representation.id.as_deref(), Some("v0"));
     }
 }
