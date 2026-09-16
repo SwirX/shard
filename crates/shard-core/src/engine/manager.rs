@@ -221,6 +221,14 @@ async fn run_download_one(
     progress_tx: &Option<mpsc::Sender<ProgressEvent>>,
     url: &str,
 ) -> DownloadResult<DownloadOutcome> {
+    // Preflight: refuse to start when the target filesystem is critically low.
+    let target_dir = if options.dest_path.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        &options.dest_path
+    };
+    super::disk::check_headroom(target_dir)?;
+
     let remote = Arc::new(resolver.resolve(url).await?);
     let dest_path = resolve_destination(options, &remote);
     let stream_client = client.clone();

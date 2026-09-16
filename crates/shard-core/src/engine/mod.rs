@@ -1,5 +1,6 @@
 pub mod checkpoint;
 pub mod control;
+pub mod disk;
 pub mod dispatch;
 pub mod error;
 pub mod http;
