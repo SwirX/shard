@@ -43,8 +43,6 @@ pub struct Period {
 pub struct AdaptationSet {
     pub content_type: Option<String>,
     pub mime_type: Option<String>,
-    /// Representations are parsed in a later pass; a scaffold retains the
-    /// grouping without the per-representation detail yet.
     pub representations: Vec<Representation>,
 }
 
@@ -65,6 +63,7 @@ pub fn parse(input: &str) -> Result<Manifest, ParseError> {
     let mut periods = Vec::new();
     let mut current_period: Option<Period> = None;
     let mut current_adaptation: Option<AdaptationSet> = None;
+    let mut current_representation: Option<Representation> = None;
     let mut in_base_url = false;
 
     let mut buf = Vec::new();
@@ -83,6 +82,9 @@ pub fn parse(input: &str) -> Result<Manifest, ParseError> {
                 b"AdaptationSet" => {
                     current_adaptation = Some(parse_adaptation_attrs(&e));
                 }
+                b"Representation" => {
+                    current_representation = Some(parse_representation_attrs(&e));
+                }
                 b"BaseURL" => in_base_url = true,
                 _ => {}
             },
@@ -93,6 +95,11 @@ pub fn parse(input: &str) -> Result<Manifest, ParseError> {
                 b"AdaptationSet" => {
                     if let Some(period) = current_period.as_mut() {
                         period.adaptation_sets.push(parse_adaptation_attrs(&e));
+                    }
+                }
+                b"Representation" => {
+                    if let Some(set) = current_adaptation.as_mut() {
+                        set.representations.push(parse_representation_attrs(&e));
                     }
                 }
                 _ => {}
@@ -118,6 +125,13 @@ pub fn parse(input: &str) -> Result<Manifest, ParseError> {
                         && let Some(period) = current_period.as_mut()
                     {
                         period.adaptation_sets.push(set);
+                    }
+                }
+                b"Representation" => {
+                    if let Some(representation) = current_representation.take()
+                        && let Some(set) = current_adaptation.as_mut()
+                    {
+                        set.representations.push(representation);
                     }
                 }
                 b"BaseURL" => in_base_url = false,
@@ -192,6 +206,17 @@ fn parse_adaptation_attrs(e: &quick_xml::events::BytesStart) -> AdaptationSet {
     }
 }
 
+fn parse_representation_attrs(e: &quick_xml::events::BytesStart) -> Representation {
+    let attrs = attr_map(e);
+    Representation {
+        id: attrs.get("id").cloned(),
+        bandwidth: attrs.get("bandwidth").and_then(|v| v.parse().ok()),
+        width: attrs.get("width").and_then(|v| v.parse().ok()),
+        height: attrs.get("height").and_then(|v| v.parse().ok()),
+        codecs: attrs.get("codecs").cloned(),
+    }
+}
+
 fn attr_map(e: &quick_xml::events::BytesStart) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for attr in e.attributes().flatten() {
@@ -239,6 +264,30 @@ mod tests {
         assert_eq!(set.content_type.as_deref(), Some("video"));
         assert_eq!(set.mime_type.as_deref(), Some("video/mp4"));
         assert!(set.representations.is_empty());
+    }
+
+    #[test]
+    fn parses_representations_under_an_adaptation_set() {
+        let mpd = r#"<MPD>
+          <Period>
+            <AdaptationSet contentType="video" mimeType="video/mp4">
+              <Representation id="v1" bandwidth="1500000" width="1920" height="1080" codecs="avc1.640028" />
+              <Representation bandwidth="800000" width="1280" height="720" />
+            </AdaptationSet>
+          </Period>
+        </MPD>"#;
+        let manifest = parse(mpd).expect("valid mpd");
+        let set = &manifest.periods[0].adaptation_sets[0];
+        assert_eq!(set.representations.len(), 2);
+        let first = &set.representations[0];
+        assert_eq!(first.id.as_deref(), Some("v1"));
+        assert_eq!(first.bandwidth, Some(1_500_000));
+        assert_eq!(first.width, Some(1920));
+        assert_eq!(first.height, Some(1080));
+        assert_eq!(first.codecs.as_deref(), Some("avc1.640028"));
+        let second = &set.representations[1];
+        assert_eq!(second.id, None);
+        assert_eq!(second.bandwidth, Some(800_000));
     }
 
     #[test]
