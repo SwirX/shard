@@ -6,11 +6,24 @@ use reqwest::Client as HttpClient;
 #[derive(Debug, Clone)]
 pub struct RemoteMetadata {
     pub final_url: String,
-    pub size: u64,
+    /// Total byte count when the source disclosed one; `None` when the content
+    /// length is unknown and the download must stream until the stream ends.
+    pub size: Option<u64>,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
     pub accepts_ranges: bool,
     pub content_disposition: Option<String>,
+}
+
+impl RemoteMetadata {
+    /// The content length established during probing, or an error when the
+    /// source never disclosed one. Only the chunked pool path may call this;
+    /// unknown-length transfers are routed to the streaming path instead.
+    pub fn known_size(&self) -> DownloadResult<u64> {
+        self.size.ok_or_else(|| {
+            DownloadError::InvalidArgument("remote did not disclose a content length".into())
+        })
+    }
 }
 
 pub struct RemoteResolver {
@@ -29,8 +42,8 @@ impl RemoteResolver {
 
     pub async fn resolve(&self, url: &str) -> DownloadResult<RemoteMetadata> {
         let final_url = self.resolve_redirects(url).await?;
-        let size = self.probe_size(&final_url).await?;
         let probe = self.probe_range(&final_url).await?;
+        let size = self.probe_size(&final_url).await?.or(probe.total);
         Ok(RemoteMetadata {
             size,
             etag: probe.etag,
@@ -53,14 +66,13 @@ impl RemoteResolver {
         Ok(final_url)
     }
 
-    async fn probe_size(&self, url: &str) -> DownloadResult<u64> {
+    async fn probe_size(&self, url: &str) -> DownloadResult<Option<u64>> {
         let response = self.client.head(url).send().await?;
         let length = response
             .headers()
             .get(http::header::CONTENT_LENGTH)
             .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-            .ok_or_else(|| DownloadError::InvalidArgument("missing content length".into()))?;
+            .and_then(|value| value.parse::<u64>().ok());
         Ok(length)
     }
 
@@ -76,17 +88,24 @@ impl RemoteResolver {
         let last_modified = header_string(response.headers(), http::header::LAST_MODIFIED);
         let content_disposition =
             header_string(response.headers(), http::header::CONTENT_DISPOSITION);
+        let content_range = response
+            .headers()
+            .get(http::header::CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok());
         let mut accepts_ranges = false;
-        if status == http::StatusCode::PARTIAL_CONTENT {
-            accepts_ranges = response
-                .headers()
-                .get(http::header::CONTENT_RANGE)
-                .and_then(|value| value.to_str().ok())
-                .map(|value| value.starts_with("bytes"))
-                .unwrap_or(false);
+        let mut total = None;
+        if status == http::StatusCode::PARTIAL_CONTENT
+            && let Some(value) = content_range
+            && value.starts_with("bytes")
+        {
+            accepts_ranges = true;
+            total = value
+                .split_once('/')
+                .and_then(|(_, declared)| declared.parse::<u64>().ok());
         }
         Ok(RangeProbe {
             accepts_ranges,
+            total,
             etag,
             last_modified,
             content_disposition,
@@ -97,6 +116,9 @@ impl RemoteResolver {
 #[derive(Debug)]
 struct RangeProbe {
     accepts_ranges: bool,
+    /// The source total reported in `Content-Range: bytes 0-0/{total}`, used
+    /// as a fallback when the HEAD probe carried no content length.
+    total: Option<u64>,
     etag: Option<String>,
     last_modified: Option<String>,
     content_disposition: Option<String>,

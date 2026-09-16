@@ -233,7 +233,7 @@ async fn run_download_one(
     let mut dest_path = resolve_destination(options, &remote);
     let stream_client = client.clone();
 
-    if !remote.accepts_ranges {
+    if !remote.accepts_ranges || remote.size.is_none() {
         dest_path = auto_rename_if_present(&dest_path, false);
         remove_sidecar(&dest_path);
         let writer = Arc::new(PositionalWriter::open(&dest_path)?);
@@ -254,16 +254,19 @@ async fn run_download_one(
         return single;
     }
 
-    let resumed = prepare_resume(options, &remote, &dest_path)?;
+    // A ranges-negotiating source always discloses the total via
+    // Content-Range, so the size is guaranteed to be present here.
+    let size = remote.known_size()?;
+    let resumed = prepare_resume(options, &remote, size, &dest_path)?;
     if resumed.is_none() {
         // Fresh download: step aside when the destination is already taken.
         dest_path = auto_rename_if_present(&dest_path, false);
     }
 
-    let (plan, effective_chunk_size) = build_plan(options, &remote, &dest_path, resumed.as_ref());
+    let (plan, effective_chunk_size) = build_plan(options, size, &dest_path, resumed.as_ref());
     if let Some(tx) = progress_tx {
         let _ = tx.try_send(ProgressEvent::Start {
-            total: remote.size,
+            total: size,
             chunk_size: effective_chunk_size,
         });
     }
@@ -271,9 +274,9 @@ async fn run_download_one(
     let plan = Arc::new(plan);
     let dispatcher = Arc::new(crate::engine::dispatch::ChunkDispatcher::new(plan));
     let writer = Arc::new(open_writer(&dest_path, resumed.is_some())?);
-    writer.preallocate(remote.size)?;
+    writer.preallocate(size)?;
 
-    let template = manifest_template(options, &remote, &dest_path, effective_chunk_size);
+    let template = manifest_template(options, &remote, &dest_path, effective_chunk_size, size);
     let checkpoint = CheckpointGuard::spawn(
         &dest_path,
         template,
@@ -301,7 +304,7 @@ async fn run_download_one(
             checkpoint.finish().await?;
             Ok(DownloadOutcome {
                 final_url: remote.final_url.clone(),
-                size: remote.size,
+                size,
                 sha256: String::new(),
                 dest_path,
                 status: OutcomeStatus::Cancelled,
@@ -313,7 +316,7 @@ async fn run_download_one(
             checkpoint.finish().await?;
             Ok(DownloadOutcome {
                 final_url: remote.final_url.clone(),
-                size: remote.size,
+                size,
                 sha256,
                 dest_path,
                 status: OutcomeStatus::Completed,
@@ -351,6 +354,7 @@ async fn run_download_one(
 fn prepare_resume(
     options: &DownloadOptions,
     remote: &RemoteMetadata,
+    remote_size: u64,
     dest: &Path,
 ) -> DownloadResult<Option<Manifest>> {
     if !options.resume {
@@ -365,7 +369,7 @@ fn prepare_resume(
         Err(_) => return Ok(None),
     };
     let current = RemoteSnapshot {
-        size: remote.size,
+        size: remote_size,
         etag: remote.etag.clone(),
         last_modified: remote.last_modified.clone(),
     };
@@ -377,7 +381,7 @@ fn prepare_resume(
 
 fn build_plan(
     options: &DownloadOptions,
-    remote: &RemoteMetadata,
+    remote_size: u64,
     dest: &Path,
     resumed: Option<&Manifest>,
 ) -> (ChunkPlan, u64) {
@@ -397,7 +401,7 @@ fn build_plan(
         None => {
             remove_sidecar(dest);
             (
-                ChunkPlan::build(remote.size, options.chunk_size),
+                ChunkPlan::build(remote_size, options.chunk_size),
                 options.chunk_size,
             )
         }
@@ -422,21 +426,21 @@ async fn run_single_stream(
         policy: retry_policy(options),
     };
     match download_single_stream(client, writer, controller, &spec, progress_tx).await {
-        Ok(()) => {
+        Ok(actual_size) => {
             let sha256 = hash_file(dest).await?;
-            let template = manifest_template(options, remote, dest, remote.size.max(1));
+            let template = manifest_template(options, remote, dest, actual_size.max(1), actual_size);
             let manifest = template.into_manifest(
                 vec![ChunkEntry {
                     start: 0,
-                    end: remote.size.saturating_sub(1),
-                    downloaded: remote.size,
+                    end: actual_size.saturating_sub(1),
+                    downloaded: actual_size,
                 }],
                 Some(sha256.clone()),
             );
             manifest.save_atomic(dest)?;
             Ok(DownloadOutcome {
                 final_url: remote.final_url.clone(),
-                size: remote.size,
+                size: actual_size,
                 sha256,
                 dest_path: dest.to_path_buf(),
                 status: OutcomeStatus::Completed,
@@ -444,7 +448,7 @@ async fn run_single_stream(
         }
         Err(DownloadError::Canceled) => Ok(DownloadOutcome {
             final_url: remote.final_url.clone(),
-            size: remote.size,
+            size: remote.size.unwrap_or(0),
             sha256: String::new(),
             dest_path: dest.to_path_buf(),
             status: OutcomeStatus::Cancelled,
@@ -466,6 +470,7 @@ fn manifest_template(
     remote: &RemoteMetadata,
     dest: &Path,
     chunk_size: u64,
+    remote_size: u64,
 ) -> ManifestTemplate {
     let filename = dest
         .file_name()
@@ -476,7 +481,7 @@ fn manifest_template(
         final_url: remote.final_url.clone(),
         filename,
         remote: RemoteSnapshot {
-            size: remote.size,
+            size: remote_size,
             etag: remote.etag.clone(),
             last_modified: remote.last_modified.clone(),
         },
@@ -882,7 +887,7 @@ mod tests {
         };
         let metadata = RemoteMetadata {
             final_url: "http://x/file.bin".into(),
-            size: 10,
+            size: Some(10),
             etag: None,
             last_modified: None,
             accepts_ranges: true,
@@ -926,7 +931,7 @@ mod tests {
         };
         let metadata = RemoteMetadata {
             final_url: "http://x/movie.mp4".into(),
-            size: 10,
+            size: Some(10),
             etag: None,
             last_modified: None,
             accepts_ranges: true,
@@ -1165,6 +1170,82 @@ mod tests {
         assert_eq!(outcome.sha256, expected_sha256(&body));
         assert_eq!(std::fs::read(&dest).unwrap(), body);
         assert_eq!(server.request_count(), 4);
+        let _ = std::fs::remove_file(&dest);
+        let _ = std::fs::remove_file(sidecar_path(&dest));
+    }
+
+    #[tokio::test]
+    async fn unknown_content_length_streams_until_eof() {
+        let body = deterministic_body(3 * 1024 * 1024, 8203);
+        let server = TestServer::spawn_with(
+            body.clone(),
+            handler::ServerFeatures {
+                ranges: handler::RangesMode::None,
+                hide_content_length: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        let dest = std::env::temp_dir().join("shard-unknown-length.bin");
+        let manager = DownloadManager::new().unwrap();
+
+        let outcome = manager
+            .download(
+                &DownloadOptions {
+                    url: server.url(),
+                    dest_path: dest.clone(),
+                    chunk_size: 512 * 1024,
+                    connections: 4,
+                    max_attempts: 3,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.status, OutcomeStatus::Completed);
+        assert_eq!(outcome.size, body.len() as u64);
+        assert_eq!(outcome.sha256, expected_sha256(&body));
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        let _ = std::fs::remove_file(&dest);
+        let _ = std::fs::remove_file(sidecar_path(&dest));
+    }
+
+    #[tokio::test]
+    async fn hidden_length_with_ranges_recovers_size_from_content_range() {
+        let body = deterministic_body(2 * 1024 * 1024, 5555);
+        let server = TestServer::spawn_with(
+            body.clone(),
+            handler::ServerFeatures {
+                ranges: handler::RangesMode::Full,
+                hide_content_length: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        let dest = std::env::temp_dir().join("shard-hidden-length-ranges.bin");
+        let manager = DownloadManager::new().unwrap();
+
+        let outcome = manager
+            .download(
+                &DownloadOptions {
+                    url: server.url(),
+                    dest_path: dest.clone(),
+                    chunk_size: 256 * 1024,
+                    connections: 4,
+                    max_attempts: 3,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.status, OutcomeStatus::Completed);
+        assert_eq!(outcome.size, body.len() as u64);
+        assert_eq!(outcome.sha256, expected_sha256(&body));
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
         let _ = std::fs::remove_file(&dest);
         let _ = std::fs::remove_file(sidecar_path(&dest));
     }
