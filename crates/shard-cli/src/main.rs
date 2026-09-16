@@ -17,7 +17,8 @@ mod registry;
 #[command(
     name = "shard",
     version,
-    about = "Native concurrent HTTP range download engine"
+    about = "Native concurrent HTTP range download engine",
+    disable_help_subcommand = true
 )]
 struct Cli {
     #[command(subcommand)]
@@ -38,13 +39,15 @@ enum Command {
         #[arg(
             short,
             long,
-            help = "number of concurrent workers (default: config or 8)"
+            help = "number of concurrent workers (default: config or 8)",
+            long_help = "number of concurrent workers (default: config or 8)\n\nExample: shard download <url> --connections 16"
         )]
         connections: Option<usize>,
         #[arg(
             short,
             long,
-            help = "output path or directory (defaults to download dir)"
+            help = "output path or directory (defaults to download dir)",
+            long_help = "output path or directory (defaults to download dir)\n\nExample: shard download <url> -o ~/Downloads/setup.exe"
         )]
         output: Option<PathBuf>,
         #[arg(long, help = "chunk size in bytes (default: config or 8 MiB)")]
@@ -53,14 +56,16 @@ enum Command {
         max_attempts: Option<u32>,
         #[arg(
             long,
-            help = "max transfer rate in bytes per second, 0 = unlimited (default: config or 0)"
+            help = "max transfer rate in bytes per second, 0 = unlimited (default: config or 0)",
+            long_help = "max transfer rate in bytes per second, 0 = unlimited (default: config or 0)\nAccepts suffixes K, M, G.\n\nExample: shard download <url> --limit 8M"
         )]
         limit: Option<u64>,
         #[arg(
             long,
             num_args = 0..=1,
             default_missing_value = "true",
-            help = "prefer Nerd Font eyecandy over TTY-safe hash glyphs (overrides shard.conf)"
+            help = "prefer Nerd Font eyecandy over TTY-safe hash glyphs (overrides shard.conf)",
+            long_help = "prefer Nerd Font eyecandy over TTY-safe hash glyphs (overrides shard.conf)\n\nExample: shard download <url> --eyecandy"
         )]
         eyecandy: Option<bool>,
         #[arg(long, value_enum, help = "colorize output (overrides shard.conf)")]
@@ -106,6 +111,10 @@ enum Command {
             help = "batch list: one address per line, `> dest` pins a destination"
         )]
         file: PathBuf,
+    },
+    Help {
+        /// Show help for a specific subcommand.
+        command: Option<String>,
     },
 }
 
@@ -259,6 +268,22 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             daemon::run().await?;
         }
         Command::Batch { file } => batch_cli(&file).await?,
+        Command::Help { command } => {
+            let conf = config::Config::load()?;
+            let color_on = conf.style.color.resolves_to(std::io::stdout().is_terminal());
+            match command {
+                Some(name) => match crate::cli::help::render_subcommand_help(&name, color_on) {
+                    Some(text) => print!("{text}"),
+                    None => anyhow::bail!("unknown subcommand: {name}"),
+                },
+                None => {
+                    let text = crate::cli::help::render_help(color_on);
+                    print!("{text}");
+                    let style = crate::cli::style::Style::new(color_on, conf.style.prefer_eyecandy);
+                    print!("\n{}", crate::cli::help::examples_block(&style));
+                }
+            }
+        }
     }
     Ok(())
 }
