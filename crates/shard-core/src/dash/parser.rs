@@ -177,6 +177,52 @@ pub fn parse(input: &str) -> Result<Manifest, ParseError> {
     }
 }
 
+impl AdaptationSet {
+    /// Best-fit representation for a target viewport height: the tallest
+    /// rendition at or below `target_height`, or the shortest one when all
+    /// renditions are taller than the target. Representations without a height
+    /// are ranked by bandwidth instead.
+    pub fn best_for_resolution(&self, target_height: u64) -> Option<&Representation> {
+        let mut by_height: Vec<&Representation> = self
+            .representations
+            .iter()
+            .filter(|r| r.height.is_some() && r.width.is_some())
+            .collect();
+        if by_height.is_empty() {
+            return self
+                .representations
+                .iter()
+                .max_by_key(|r| r.bandwidth.unwrap_or(0));
+        }
+        by_height.sort_by_key(|r| r.height.unwrap());
+        // Highest rendition at or below the target.
+        if let Some(best) = by_height
+            .iter()
+            .filter(|r| r.height.unwrap() <= target_height)
+            .max_by_key(|r| r.height.unwrap())
+        {
+            return Some(best);
+        }
+        // All taller — pick the shortest.
+        Some(by_height[0])
+    }
+
+    /// Narrow the set to a single representation by a target resolution, then
+    /// resolve its segment urls through the manifest.
+    pub fn pick_for_resolution(
+        &self,
+        manifest: &Manifest,
+        period: &Period,
+        target_height: u64,
+    ) -> Result<Representation, ParseError> {
+        let representation = self
+            .best_for_resolution(target_height)
+            .ok_or_else(|| ParseError("adaptation set has no representations".to_string()))?;
+        let _ = manifest.segment_urls(period, representation)?;
+        Ok(representation.clone())
+    }
+}
+
 impl Manifest {
     /// Full URLs of the named segment of `representation` under `period`,
     /// resolved against the manifest base URL. Uses the representation's
@@ -454,5 +500,55 @@ mod tests {
         assert_eq!(urls.len(), 2);
         assert_eq!(urls[0], "https://media.example.com/f/t-0.m4s");
         assert_eq!(urls[1], "https://media.example.com/f/t-5400000.m4s");
+    }
+
+    #[test]
+    fn picks_best_resolution_for_target_height() {
+        let mpd = r#"<MPD>
+          <BaseURL>http://cdn.example.com/vod/</BaseURL>
+          <Period duration="PT60S">
+            <AdaptationSet contentType="video">
+              <Representation id="v0" bandwidth="100" width="320" height="180">
+                <SegmentTemplate timescale="1" duration="10" startNumber="1" media="seg-$Number$.m4s" />
+              </Representation>
+              <Representation id="v1" bandwidth="500" width="1280" height="720">
+                <SegmentTemplate timescale="1" duration="10" startNumber="1" media="seg-$Number$.m4s" />
+              </Representation>
+              <Representation id="v2" bandwidth="1500" width="1920" height="1080">
+                <SegmentTemplate timescale="1" duration="10" startNumber="1" media="seg-$Number$.m4s" />
+              </Representation>
+            </AdaptationSet>
+          </Period>
+        </MPD>"#;
+        let manifest = parse(mpd).expect("valid mpd");
+        let period = &manifest.periods[0];
+        let set = &period.adaptation_sets[0];
+        let picked = set.pick_for_resolution(&manifest, period, 720).unwrap();
+        assert_eq!(picked.id.as_deref(), Some("v1"));
+        let picked = set.pick_for_resolution(&manifest, period, 1080).unwrap();
+        assert_eq!(picked.id.as_deref(), Some("v2"));
+        let picked = set.pick_for_resolution(&manifest, period, 2000).unwrap();
+        assert_eq!(picked.id.as_deref(), Some("v2"));
+        // target below all renditions: picks the shortest.
+        let picked = set.pick_for_resolution(&manifest, period, 150).unwrap();
+        assert_eq!(picked.id.as_deref(), Some("v0"));
+    }
+
+    #[test]
+    fn falls_back_to_bandwidth_when_no_height() {
+        let mpd = r#"<MPD>
+          <BaseURL>http://cdn.example.com/vod/</BaseURL>
+          <Period duration="PT60S">
+            <AdaptationSet contentType="video">
+              <Representation id="a0" bandwidth="100" />
+              <Representation id="a1" bandwidth="900" />
+            </AdaptationSet>
+          </Period>
+        </MPD>"#;
+        let manifest = parse(mpd).expect("valid mpd");
+        let period = &manifest.periods[0];
+        let set = &period.adaptation_sets[0];
+        let best = set.best_for_resolution(720).expect("picked by bandwidth");
+        assert_eq!(best.id.as_deref(), Some("a1"));
     }
 }
