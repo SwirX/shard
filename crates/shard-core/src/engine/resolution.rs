@@ -1,13 +1,88 @@
-/// Height-based representation picker shared by the dash and future HLS lanes.
-///
-/// The picker operates on a small, typed view of each rendition — just enough
-/// to make a selection decision without pulling in the full parser graph.
+//! Height-based representation picker shared by the dash and future HLS lanes,
+//! plus a short-lived URL resolution cache for the daemon.
+//!
+//! The picker operates on a small, typed view of each rendition — just enough
+//! to make a selection decision without pulling in the full parser graph.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
     pub id: String,
     pub height: u64,
     pub bandwidth: u64,
+}
+
+/// Result of resolving a URL to its final destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedUrl {
+    pub final_url: String,
+    pub content_length: u64,
+}
+
+/// Time-to-live for a cached URL resolution.
+pub const RESOLUTION_TTL: Duration = Duration::from_secs(300);
+
+/// A thread-safe URL-resolution cache that expires entries after a TTL.
+///
+/// The expensive network lookup happens in the caller; this type owns only
+/// the bookkeeping so it has no I/O and is trivially testable.
+pub struct UrlCache {
+    entries: Mutex<HashMap<String, CacheEntry>>,
+    ttl: Duration,
+}
+
+struct CacheEntry {
+    resolved: ResolvedUrl,
+    inserted_at: Instant,
+}
+
+impl UrlCache {
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+            ttl,
+        }
+    }
+
+    pub fn with_default_ttl() -> Self {
+        Self::new(RESOLUTION_TTL)
+    }
+
+    /// Return the cached resolution for `url` when it is fresh; a stale entry
+    /// is dropped on read and reported as a miss.
+    pub fn get(&self, url: &str) -> Option<ResolvedUrl> {
+        let mut entries = self.entries.lock().expect("url cache poisoned");
+        let entry = entries.get(url)?;
+        if entry.inserted_at.elapsed() > self.ttl {
+            entries.remove(url);
+            return None;
+        }
+        Some(entry.resolved.clone())
+    }
+
+    /// Store a resolution under `url`, replacing any prior entry.
+    pub fn insert(&self, url: String, resolved: ResolvedUrl) {
+        let mut entries = self.entries.lock().expect("url cache poisoned");
+        entries.insert(
+            url,
+            CacheEntry {
+                resolved,
+                inserted_at: Instant::now(),
+            },
+        );
+    }
+
+    /// Number of entries currently held (used by tests and status).
+    pub fn len(&self) -> usize {
+        self.entries.lock().expect("url cache poisoned").len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 /// Pick the best rendition for `target_height`: the tallest rendition at or
@@ -85,5 +160,54 @@ mod tests {
                 bandwidth: *bw,
             })
             .collect()
+    }
+
+    #[test]
+    fn cache_hit_returns_stored_resolution() {
+        let cache = UrlCache::with_default_ttl();
+        let resolved = ResolvedUrl {
+            final_url: "https://cdn.example.com/final.bin".into(),
+            content_length: 42,
+        };
+        cache.insert("https://s.example/x".into(), resolved.clone());
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.get("https://s.example/x"), Some(resolved));
+    }
+
+    #[test]
+    fn cache_miss_returns_none() {
+        let cache = UrlCache::with_default_ttl();
+        assert_eq!(cache.get("https://nothing.example"), None);
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn stale_entry_is_dropped_and_reported_as_miss() {
+        let cache = UrlCache::new(Duration::from_millis(30));
+        cache.insert(
+            "https://s.example/x".into(),
+            ResolvedUrl {
+                final_url: "https://cdn.example.com/final.bin".into(),
+                content_length: 42,
+            },
+        );
+        assert!(cache.get("https://s.example/x").is_some());
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(cache.get("https://s.example/x"), None);
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn reinsert_refreshes_the_ttl() {
+        let cache = UrlCache::new(Duration::from_millis(80));
+        let make = |len| ResolvedUrl {
+            final_url: format!("https://cdn.example.com/{len}.bin"),
+            content_length: len,
+        };
+        cache.insert("https://s.example/x".into(), make(1));
+        std::thread::sleep(Duration::from_millis(40));
+        cache.insert("https://s.example/x".into(), make(2));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(cache.get("https://s.example/x"), Some(make(2)));
     }
 }

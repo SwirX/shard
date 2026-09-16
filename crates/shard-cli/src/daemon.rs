@@ -5,6 +5,8 @@ use shard_core::engine::{
     Controller, DownloadManager, DownloadOptions, FiletypeRouting, OutcomeStatus, ProgressEvent,
     RateLimiter,
 };
+use shard_core::engine::metadata::RemoteResolver;
+use shard_core::engine::resolution::{ResolvedUrl, UrlCache};
 use shard_daemon::{Backend, Daemon};
 use shard_rpc::{DownloadInfo, DownloadStatus, Request, Response};
 use std::collections::HashMap;
@@ -85,6 +87,8 @@ struct DaemonBackend {
     manager: DownloadManager,
     conf: Config,
     state: DaemonState,
+    resolver: RemoteResolver,
+    url_cache: UrlCache,
 }
 
 impl DaemonBackend {
@@ -104,7 +108,41 @@ impl DaemonBackend {
                 global_limit,
                 bus,
             },
+            resolver: RemoteResolver::new()?,
+            url_cache: UrlCache::with_default_ttl(),
         })
+    }
+
+    /// Resolve a URL to its final destination, reloading the entry from the
+    /// remote when the five-minute cache has gone stale.
+    async fn resolve_url(&self, url: &str) -> Response {
+        if let Some(hit) = self.url_cache.get(url) {
+            return Response::Resolved {
+                original: url.to_string(),
+                resolved_url: hit.final_url,
+                content_length: hit.content_length,
+            };
+        }
+        match self.resolver.resolve(url).await {
+            Ok(metadata) => {
+                self.url_cache.insert(
+                    url.to_string(),
+                    ResolvedUrl {
+                        final_url: metadata.final_url.clone(),
+                        content_length: metadata.size,
+                    },
+                );
+                Response::Resolved {
+                    original: url.to_string(),
+                    resolved_url: metadata.final_url,
+                    content_length: metadata.size,
+                }
+            }
+            Err(err) => Response::Error {
+                code: "resolve_failed".into(),
+                message: err.to_string(),
+            },
+        }
     }
 
     async fn start_download(
@@ -274,6 +312,7 @@ impl Backend for DaemonBackend {
             Request::Pause { id } => self.control(&id, Controller::pause).await,
             Request::Resume { id } => self.control(&id, Controller::resume).await,
             Request::Cancel { id } => self.control(&id, Controller::cancel).await,
+            Request::Resolve { url } => self.resolve_url(&url).await,
             Request::Watch => Response::Error {
                 code: "watch_via_socket".into(),
                 message: "the transport streams Watch snapshots itself".into(),
