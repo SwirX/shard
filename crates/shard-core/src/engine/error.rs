@@ -14,6 +14,8 @@ pub enum DownloadError {
     RangeUnsupported,
     #[error("http status {status} for {url}")]
     HttpStatus { status: u16, url: String },
+    #[error("invalid header value: {0}")]
+    InvalidHeader(#[from] http::header::InvalidHeaderValue),
     #[error("{0} chunks failed after exhausting retry attempts")]
     ChunksFailed(usize),
     #[error("download cancelled by user")]
