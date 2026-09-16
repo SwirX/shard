@@ -55,6 +55,7 @@ pub struct Representation {
     pub height: Option<u64>,
     pub codecs: Option<String>,
     pub segment_template: Option<SegmentTemplate>,
+    pub segment_list: Option<SegmentList>,
 }
 
 /// A `<SegmentTemplate>` describing segments via a pattern and duration.
@@ -70,6 +71,16 @@ pub struct SegmentTemplate {
     pub start_number: u64,
 }
 
+/// An explicit `<SegmentList>` enumerating every media segment by url,
+/// used when the representation does not declare a segment template.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SegmentList {
+    /// Url of the init segment from an `<Initialization>` child, when present.
+    pub initialization: Option<String>,
+    /// The `media` attribute of each `<SegmentURL>` child, in order.
+    pub segment_urls: Vec<String>,
+}
+
 pub fn parse(input: &str) -> Result<DashManifest, ParseError> {
     let mut reader = Reader::from_str(input);
     reader.config_mut().trim_text(true);
@@ -78,6 +89,8 @@ pub fn parse(input: &str) -> Result<DashManifest, ParseError> {
     let mut current_period: Option<Period> = None;
     let mut current_adaptation: Option<AdaptationSet> = None;
     let mut current_representation: Option<Representation> = None;
+    let mut current_segment_list: Option<SegmentList> = None;
+    let mut in_segment_list = false;
     let mut in_base_url = false;
 
     let mut buf = Vec::new();
@@ -104,6 +117,13 @@ pub fn parse(input: &str) -> Result<DashManifest, ParseError> {
                         representation.segment_template = Some(parse_segment_template_attrs(&e));
                     }
                 }
+                b"SegmentList" => {
+                    current_segment_list = Some(SegmentList {
+                        initialization: None,
+                        segment_urls: Vec::new(),
+                    });
+                    in_segment_list = true;
+                }
                 b"BaseURL" => in_base_url = true,
                 _ => {}
             },
@@ -124,6 +144,35 @@ pub fn parse(input: &str) -> Result<DashManifest, ParseError> {
                 b"SegmentTemplate" => {
                     if let Some(representation) = current_representation.as_mut() {
                         representation.segment_template = Some(parse_segment_template_attrs(&e));
+                    }
+                }
+                b"SegmentList" => {
+                    let list = Some(SegmentList {
+                        initialization: None,
+                        segment_urls: Vec::new(),
+                    });
+                    if let Some(representation) = current_representation.as_mut() {
+                        representation.segment_list = list;
+                    }
+                }
+                b"SegmentURL" => {
+                    let attrs = attr_map(&e);
+                    if in_segment_list
+                        && let Some(list) = current_segment_list.as_mut()
+                        && let Some(media) = attrs.get("media").cloned()
+                    {
+                        list.segment_urls.push(media);
+                    }
+                }
+                b"Initialization" => {
+                    let attrs = attr_map(&e);
+                    if in_segment_list
+                        && let Some(list) = current_segment_list.as_mut()
+                    {
+                        list.initialization = attrs
+                            .get("sourceURL")
+                            .or_else(|| attrs.get("media"))
+                            .cloned();
                     }
                 }
                 _ => {}
@@ -157,6 +206,14 @@ pub fn parse(input: &str) -> Result<DashManifest, ParseError> {
                     {
                         set.representations.push(representation);
                     }
+                }
+                b"SegmentList" => {
+                    if let Some(list) = current_segment_list.take()
+                        && let Some(representation) = current_representation.as_mut()
+                    {
+                        representation.segment_list = Some(list);
+                    }
+                    in_segment_list = false;
                 }
                 b"BaseURL" => in_base_url = false,
                 _ => {}
@@ -269,7 +326,8 @@ impl DashManifest {
 
     /// Full URLs of the named segment of `representation` under `period`,
     /// resolved against the manifest base URL. Uses the representation's
-    /// `$Number$` or `$Time$` template, whichever it declares.
+    /// explicit `SegmentList` when present, otherwise the `$Number$`/`$Time$`
+    /// template whichever it declares.
     pub fn segment_urls(
         &self,
         period: &Period,
@@ -279,6 +337,16 @@ impl DashManifest {
             .base_url
             .as_deref()
             .ok_or_else(|| ParseError("manifest declares no base URL".to_string()))?;
+        if let Some(list) = representation.segment_list.as_ref() {
+            if list.segment_urls.is_empty() {
+                return Err(ParseError("segment list declares no segment urls".to_string()));
+            }
+            return Ok(list
+                .segment_urls
+                .iter()
+                .map(|media| join_segment_url(base, media))
+                .collect());
+        }
         let template = representation
             .segment_template
             .as_ref()
@@ -413,6 +481,7 @@ fn parse_representation_attrs(e: &quick_xml::events::BytesStart) -> Representati
         height: attrs.get("height").and_then(|v| v.parse().ok()),
         codecs: attrs.get("codecs").cloned(),
         segment_template: None,
+        segment_list: None,
     }
 }
 
@@ -660,5 +729,61 @@ mod tests {
         assert_eq!(super::DEFAULT_TARGET_HEIGHT, 720);
         let (rep_default, _) = super::resolve_segments(mpd, None).expect("default resolve");
         assert_eq!(rep_default.id.as_deref(), Some("v1"));
+    }
+
+    #[test]
+    fn resolves_segments_from_an_explicit_segment_list() {
+        let mpd = r#"<MPD>
+          <BaseURL>http://cdn.example.com/vod/</BaseURL>
+          <Period duration="PT12S">
+            <AdaptationSet contentType="video">
+              <Representation id="v0" bandwidth="1400" width="1280" height="720">
+                <SegmentList timescale="1" duration="4">
+                  <Initialization sourceURL="init.mp4" />
+                  <SegmentURL media="seg-1.m4s" />
+                  <SegmentURL media="seg-2.m4s" />
+                  <SegmentURL media="seg-3.m4s" />
+                </SegmentList>
+              </Representation>
+            </AdaptationSet>
+          </Period>
+        </MPD>"#;
+        let manifest = parse(mpd).expect("valid mpd");
+        let representation = &manifest.periods[0].adaptation_sets[0].representations[0];
+        let list = representation.segment_list.as_ref().expect("has segment list");
+        assert_eq!(list.initialization.as_deref(), Some("init.mp4"));
+        assert_eq!(list.segment_urls.len(), 3);
+        let urls = manifest
+            .segment_urls(&manifest.periods[0], representation)
+            .expect("resolve");
+        assert_eq!(
+            urls,
+            vec![
+                "http://cdn.example.com/vod/seg-1.m4s",
+                "http://cdn.example.com/vod/seg-2.m4s",
+                "http://cdn.example.com/vod/seg-3.m4s",
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_a_segment_list_with_no_urls() {
+        let mpd = r#"<MPD>
+          <BaseURL>http://cdn.example.com/vod/</BaseURL>
+          <Period duration="PT4S">
+            <AdaptationSet contentType="video">
+              <Representation id="v0" bandwidth="500">
+                <SegmentList />
+              </Representation>
+            </AdaptationSet>
+          </Period>
+        </MPD>"#;
+        let manifest = parse(mpd).expect("valid mpd");
+        let representation = &manifest.periods[0].adaptation_sets[0].representations[0];
+        assert!(representation.segment_list.is_some());
+        let err = manifest
+            .segment_urls(&manifest.periods[0], representation)
+            .expect_err("empty list");
+        assert!(err.0.contains("no segment urls"));
     }
 }
