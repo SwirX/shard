@@ -54,6 +54,20 @@ pub struct Representation {
     pub width: Option<u64>,
     pub height: Option<u64>,
     pub codecs: Option<String>,
+    pub segment_template: Option<SegmentTemplate>,
+}
+
+/// A `<SegmentTemplate>` describing segments via a pattern and duration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SegmentTemplate {
+    /// Media pattern with `$Number$` / `$Time$` placeholders.
+    pub media: Option<String>,
+    /// `timescale` units per second; defaults to 1.
+    pub timescale: u64,
+    /// Nominal segment duration in `timescale` units.
+    pub duration: Option<u64>,
+    /// Value substituted for `$Number$` on the first segment.
+    pub start_number: u64,
 }
 
 pub fn parse(input: &str) -> Result<Manifest, ParseError> {
@@ -85,6 +99,11 @@ pub fn parse(input: &str) -> Result<Manifest, ParseError> {
                 b"Representation" => {
                     current_representation = Some(parse_representation_attrs(&e));
                 }
+                b"SegmentTemplate" => {
+                    if let Some(representation) = current_representation.as_mut() {
+                        representation.segment_template = Some(parse_segment_template_attrs(&e));
+                    }
+                }
                 b"BaseURL" => in_base_url = true,
                 _ => {}
             },
@@ -100,6 +119,11 @@ pub fn parse(input: &str) -> Result<Manifest, ParseError> {
                 b"Representation" => {
                     if let Some(set) = current_adaptation.as_mut() {
                         set.representations.push(parse_representation_attrs(&e));
+                    }
+                }
+                b"SegmentTemplate" => {
+                    if let Some(representation) = current_representation.as_mut() {
+                        representation.segment_template = Some(parse_segment_template_attrs(&e));
                     }
                 }
                 _ => {}
@@ -151,6 +175,81 @@ pub fn parse(input: &str) -> Result<Manifest, ParseError> {
         }
         None => Err(ParseError("missing MPD root element".to_string())),
     }
+}
+
+impl Manifest {
+    /// Full URLs of the named segment of `representation` under `period`,
+    /// resolved against the manifest base URL. Uses the representation's
+    /// `$Number$` or `$Time$` template, whichever it declares.
+    pub fn segment_urls(
+        &self,
+        period: &Period,
+        representation: &Representation,
+    ) -> Result<Vec<String>, ParseError> {
+        let base = self
+            .base_url
+            .as_deref()
+            .ok_or_else(|| ParseError("manifest declares no base URL".to_string()))?;
+        let template = representation
+            .segment_template
+            .as_ref()
+            .ok_or_else(|| ParseError("representation has no segment template".to_string()))?;
+        let media = template
+            .media
+            .as_deref()
+            .ok_or_else(|| ParseError("segment template declares no media pattern".to_string()))?;
+        let count = period
+            .duration_seconds
+            .zip(template.duration)
+            .zip(Some(template.timescale))
+            .map(|((duration, seg_duration), timescale)| {
+                let per_segment = seg_duration as f64 / timescale.max(1) as f64;
+                if per_segment <= 0.0 {
+                    0
+                } else {
+                    (duration / per_segment).ceil() as usize
+                }
+            })
+            .unwrap_or(1);
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let number = template.start_number + i as u64;
+            let url = render_segment_url(base, media, number, period, representation);
+            out.push(url);
+        }
+        Ok(out)
+    }
+}
+
+// Substitute the `$Number$` / `$Time$` placeholders in a media pattern.
+fn render_segment_url(
+    base: &str,
+    media: &str,
+    number: u64,
+    period: &Period,
+    representation: &Representation,
+) -> String {
+    let _ = (period, representation);
+    if media.contains("$Number$") {
+        return join_segment_url(base, &media.replace("$Number$", &number.to_string()));
+    }
+    if media.contains("$Time$") {
+        let template = representation.segment_template.as_ref();
+        let start_number = template.map_or(1, |t| t.start_number);
+        // $Time$ is the segment start expressed in timescale units.
+        let time = number
+            .saturating_sub(start_number)
+            .saturating_mul(template.and_then(|t| t.duration).unwrap_or(template.map_or(1, |t| t.timescale)));
+        return join_segment_url(base, &media.replace("$Time$", &time.to_string()));
+    }
+    join_segment_url(base, media)
+}
+
+fn join_segment_url(base: &str, segment: &str) -> String {
+    if segment.starts_with("http://") || segment.starts_with("https://") || segment.starts_with('/') {
+        return segment.to_string();
+    }
+    format!("{}/{}", base.trim_end_matches('/'), segment)
 }
 
 fn non_empty(text: String) -> Option<String> {
@@ -214,6 +313,20 @@ fn parse_representation_attrs(e: &quick_xml::events::BytesStart) -> Representati
         width: attrs.get("width").and_then(|v| v.parse().ok()),
         height: attrs.get("height").and_then(|v| v.parse().ok()),
         codecs: attrs.get("codecs").cloned(),
+        segment_template: None,
+    }
+}
+
+fn parse_segment_template_attrs(e: &quick_xml::events::BytesStart) -> SegmentTemplate {
+    let attrs = attr_map(e);
+    SegmentTemplate {
+        media: attrs.get("media").cloned(),
+        timescale: attrs.get("timescale").and_then(|v| v.parse().ok()).unwrap_or(1),
+        duration: attrs.get("duration").and_then(|v| v.parse().ok()),
+        start_number: attrs
+            .get("startNumber")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1),
     }
 }
 
@@ -299,5 +412,47 @@ mod tests {
         let manifest = parse(mpd).expect("valid mpd");
         assert_eq!(manifest.periods.len(), 1);
         assert_eq!(manifest.periods[0].id.as_deref(), Some("p0"));
+    }
+
+    #[test]
+    fn resolves_segment_urls_from_number_template() {
+        let mpd = r#"<MPD>
+          <BaseURL>http://cdn.example.com/vod/</BaseURL>
+          <Period duration="PT60S">
+            <AdaptationSet contentType="video">
+              <Representation id="v0" bandwidth="100" width="320" height="180">
+                <SegmentTemplate timescale="1" duration="10" startNumber="1" media="seg-$Number$.m4s" />
+              </Representation>
+            </AdaptationSet>
+          </Period>
+        </MPD>"#;
+        let manifest = parse(mpd).expect("valid mpd");
+        let period = &manifest.periods[0];
+        let representation = &period.adaptation_sets[0].representations[0];
+        let urls = manifest.segment_urls(period, representation).expect("urls");
+        assert_eq!(urls.len(), 6);
+        assert_eq!(urls[0], "http://cdn.example.com/vod/seg-1.m4s");
+        assert_eq!(urls[5], "http://cdn.example.com/vod/seg-6.m4s");
+    }
+
+    #[test]
+    fn resolves_segment_urls_from_time_template() {
+        let mpd = r#"<MPD>
+          <BaseURL>https://media.example.com/f/</BaseURL>
+          <Period duration="PT120S">
+            <AdaptationSet contentType="video">
+              <Representation id="v0" bandwidth="100" width="320" height="180">
+                <SegmentTemplate timescale="90000" duration="5400000" startNumber="100" media="t-$Time$.m4s" />
+              </Representation>
+            </AdaptationSet>
+          </Period>
+        </MPD>"#;
+        let manifest = parse(mpd).expect("valid mpd");
+        let period = &manifest.periods[0];
+        let representation = &period.adaptation_sets[0].representations[0];
+        let urls = manifest.segment_urls(period, representation).expect("urls");
+        assert_eq!(urls.len(), 2);
+        assert_eq!(urls[0], "https://media.example.com/f/t-0.m4s");
+        assert_eq!(urls[1], "https://media.example.com/f/t-5400000.m4s");
     }
 }
