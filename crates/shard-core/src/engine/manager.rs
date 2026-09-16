@@ -230,13 +230,14 @@ async fn run_download_one(
     super::disk::check_headroom(target_dir)?;
 
     let remote = Arc::new(resolver.resolve(url).await?);
-    let dest_path = resolve_destination(options, &remote);
+    let mut dest_path = resolve_destination(options, &remote);
     let stream_client = client.clone();
 
     if !remote.accepts_ranges {
+        dest_path = auto_rename_if_present(&dest_path, false);
         remove_sidecar(&dest_path);
         let writer = Arc::new(PositionalWriter::open(&dest_path)?);
-        return run_single_stream(
+        let single = run_single_stream(
             &stream_client,
             writer,
             &remote,
@@ -246,9 +247,18 @@ async fn run_download_one(
             progress_tx,
         )
         .await;
+        if single.is_err() {
+            remove_sidecar(&dest_path);
+            let _ = std::fs::remove_file(&dest_path);
+        }
+        return single;
     }
 
     let resumed = prepare_resume(options, &remote, &dest_path)?;
+    if resumed.is_none() {
+        // Fresh download: step aside when the destination is already taken.
+        dest_path = auto_rename_if_present(&dest_path, false);
+    }
 
     let (plan, effective_chunk_size) = build_plan(options, &remote, &dest_path, resumed.as_ref());
     if let Some(tx) = progress_tx {
@@ -326,6 +336,13 @@ async fn run_download_one(
         }
         Err(err) => {
             checkpoint.finish().await?;
+            if resumed.is_none() {
+                // A fresh attempt that failed leaves a preallocated shell and its
+                // sidecar behind; discard both so a mirror retry starts clean
+                // instead of being stepped aside by auto-rename.
+                remove_sidecar(&dest_path);
+                let _ = std::fs::remove_file(&dest_path);
+            }
             Err(err)
         }
     }
@@ -511,6 +528,30 @@ fn resolve_destination(options: &DownloadOptions, metadata: &RemoteMetadata) -> 
     dir.join(name)
 }
 
+/// When a fresh download would land on a file that already exists, pick the
+/// next free `name (2).ext`-style sibling instead of silently clobbering it.
+/// Returns `dest` unchanged when the path is free or the caller is resuming.
+pub fn auto_rename_if_present(dest: &Path, resuming: bool) -> PathBuf {
+    if resuming || !dest.exists() {
+        return dest.to_path_buf();
+    }
+    let stem = dest.file_stem().map(|s| s.to_string_lossy().into_owned());
+    let extension = dest
+        .extension()
+        .map(|s| s.to_string_lossy().into_owned());
+    for counter in 2u32.. {
+        let renamed = match (&stem, &extension) {
+            (Some(name), Some(ext)) => dest.with_file_name(format!("{name} ({counter}).{ext}")),
+            (Some(name), None) => dest.with_file_name(format!("{name} ({counter})")),
+            _ => dest.with_file_name(format!("download ({counter}).bin")),
+        };
+        if !renamed.exists() {
+            return renamed;
+        }
+    }
+    unreachable!("counter loop always returns before exhaustion")
+}
+
 fn filetype_category(name: &str) -> &'static str {
     let extension = name
         .rsplit_once('.')
@@ -590,6 +631,35 @@ fn hash_file_sync(path: &Path) -> DownloadResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_rename_leaves_free_and_resuming_paths_alone() {
+        let free = std::env::temp_dir().join("shard-auto-rename-free.bin");
+        let _ = std::fs::remove_file(&free);
+        assert_eq!(auto_rename_if_present(&free, false), free);
+        let occupied = std::env::temp_dir().join("shard-auto-rename-occupied.bin");
+        std::fs::write(&occupied, b"x").unwrap();
+        assert_eq!(auto_rename_if_present(&occupied, true), occupied);
+        let _ = std::fs::remove_file(&occupied);
+    }
+
+    #[test]
+    fn auto_rename_steps_aside_on_collision_with_a_counter() {
+        let dir = std::env::temp_dir();
+        let existing = dir.join("shard-collide-video (2).mp4");
+        let original = dir.join("shard-collide-video.mp4");
+        std::fs::write(&original, b"old").unwrap();
+        std::fs::write(&existing, b"old too").unwrap();
+        let renamed = auto_rename_if_present(&original, false);
+        assert_ne!(renamed, original);
+        assert_eq!(
+            renamed,
+            dir.join("shard-collide-video (3).mp4"),
+            "counter should skip past occupied names"
+        );
+        let _ = std::fs::remove_file(&original);
+        let _ = std::fs::remove_file(&existing);
+    }
     use crate::engine::manifest::{ChunkEntry, ManifestTemplate, RemoteSnapshot, sidecar_path};
     use crate::engine::test_server::handler::ServerFeatures;
     use crate::engine::test_server::{TestServer, deterministic_body, expected_sha256, handler};
@@ -1176,5 +1246,49 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), body);
         let _ = std::fs::remove_file(&dest);
         let _ = std::fs::remove_file(sidecar_path(&dest));
+    }
+
+    #[tokio::test]
+    async fn fresh_download_steps_aside_when_the_destination_exists() {
+        let body = deterministic_body(2 * 1024 * 1024, 5150);
+        let server = TestServer::spawn_with(
+            body.clone(),
+            handler::ServerFeatures {
+                ranges: handler::RangesMode::None,
+                ..Default::default()
+            },
+        )
+        .await;
+        let dest = std::env::temp_dir().join("shard-collision.bin");
+        let renamed = std::env::temp_dir().join("shard-collision (2).bin");
+        let _ = std::fs::remove_file(&dest);
+        let _ = std::fs::remove_file(&renamed);
+        std::fs::write(&dest, b"pre-existing payload").unwrap();
+
+        let manager = DownloadManager::new().unwrap();
+        let outcome = manager
+            .download(
+                &DownloadOptions {
+                    url: server.url(),
+                    dest_path: dest.clone(),
+                    chunk_size: 512 * 1024,
+                    connections: 4,
+                    max_attempts: 3,
+                    resume: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Pre-existing bytes untouched, the fresh download landed next door.
+        assert_eq!(std::fs::read(&dest).unwrap(), b"pre-existing payload");
+        assert_eq!(outcome.dest_path, renamed);
+        assert_eq!(std::fs::read(&renamed).unwrap(), body);
+        assert_eq!(outcome.sha256, expected_sha256(&body));
+        let _ = std::fs::remove_file(&dest);
+        let _ = std::fs::remove_file(&renamed);
+        let _ = std::fs::remove_file(sidecar_path(&renamed));
     }
 }
