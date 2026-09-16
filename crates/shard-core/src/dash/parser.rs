@@ -310,6 +310,16 @@ impl DashManifest {
     }
 }
 
+/// One-call entry point: parse an MPD and pick the rendition that best fits
+/// `target_height`, returning it together with the resolved segment urls.
+/// Targets `DEFAULT_TARGET_HEIGHT` when the caller has no preference.
+pub fn resolve_segments(
+    mpd: &str,
+    target_height: Option<u64>,
+) -> Result<(Representation, Vec<String>), ParseError> {
+    parse(mpd)?.select_stream(target_height)
+}
+
 // Substitute the `$Number$` / `$Time$` placeholders in a media pattern.
 fn render_segment_url(
     base: &str,
@@ -623,5 +633,32 @@ mod tests {
         // No preference: the 720 default still prefers the video set.
         let (representation, _) = manifest.select_stream(None).expect("select default");
         assert_eq!(representation.id.as_deref(), Some("v0"));
+    }
+
+    #[test]
+    fn resolve_segments_one_call_entry_point() {
+        let mpd = r#"<MPD>
+          <BaseURL>http://cdn.example.com/live/</BaseURL>
+          <Period duration="PT10S">
+            <AdaptationSet contentType="video">
+              <Representation id="v0" bandwidth="500" width="640" height="360">
+                <SegmentTemplate timescale="1" duration="2" startNumber="1" media="s-$Number$.m4s" />
+              </Representation>
+              <Representation id="v1" bandwidth="1800" width="1280" height="720">
+                <SegmentTemplate timescale="1" duration="2" startNumber="1" media="s-$Number$.m4s" />
+              </Representation>
+            </AdaptationSet>
+          </Period>
+        </MPD>"#;
+        // Explicit preference: should land on the 720 representation.
+        let (rep, urls) =
+            super::resolve_segments(mpd, Some(720)).expect("one-call resolve");
+        assert_eq!(rep.id.as_deref(), Some("v1"));
+        assert!(!urls.is_empty());
+        assert!(urls[0].contains("s-1.m4s"));
+        // No preference: defaults to DEFAULT_TARGET_HEIGHT = 720.
+        assert_eq!(super::DEFAULT_TARGET_HEIGHT, 720);
+        let (rep_default, _) = super::resolve_segments(mpd, None).expect("default resolve");
+        assert_eq!(rep_default.id.as_deref(), Some("v1"));
     }
 }

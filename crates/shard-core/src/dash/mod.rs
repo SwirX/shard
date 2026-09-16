@@ -2,4 +2,7 @@
 
 pub mod parser;
 
-pub use parser::{AdaptationSet, DashManifest, ParseError, Period, Representation, parse};
+pub use parser::{
+    AdaptationSet, DashManifest, ParseError, Period, Representation, parse, resolve_segments,
+    DEFAULT_TARGET_HEIGHT,
+};
