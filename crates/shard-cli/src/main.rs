@@ -250,7 +250,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             };
             run_download_cli(opts, style, None).await?;
         }
-        Command::List => list_cli(json_output)?,
+        Command::List => live_list_cli(json_output).await?,
         Command::Status { id } => status_cli(id.as_deref(), json_output)?,
         Command::Pause { id } => {
             send_control(&id, crate::cli::control::ControlCommand::Pause)?;
@@ -430,6 +430,19 @@ fn list_cli(json_output: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn live_list_cli(json_output: bool) -> anyhow::Result<()> {
+    // Live tty view with progress is only meaningful on a terminal, off the
+    // registry disk path; otherwise keep the static table/json output.
+    if json_output || !std::io::stdout().is_terminal() {
+        return list_cli(json_output);
+    }
+    let style = resolve_style(None, None)?;
+    if crate::cli::live::run_live_list(style).await? {
+        return Ok(());
+    }
+    list_cli(false)
+}
+
 fn status_cli(id: Option<&str>, json_output: bool) -> anyhow::Result<()> {
     let store = registry::Registry::load();
     let needle = match id {
@@ -485,7 +498,7 @@ async fn run_download_cli(
         None => registry::new_id(),
     };
     let socket = registry::socket_path(&id);
-    let store = registry::Registry::load();
+    let mut store = registry::Registry::load();
     let entry = registry::Entry {
         id: id.clone(),
         url: opts.url.clone(),
