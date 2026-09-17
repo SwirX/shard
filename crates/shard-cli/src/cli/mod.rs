@@ -1,3 +1,4 @@
+pub mod completions;
 pub mod control;
 pub mod format;
 pub mod help;
