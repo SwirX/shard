@@ -74,7 +74,7 @@ pub async fn run() -> anyhow::Result<()> {
 /// Shared, but-avoiding-&self-borrow state handed to background tasks.
 #[derive(Clone)]
 struct DaemonState {
-    registry: Arc<Registry>,
+    registry: Arc<Mutex<Registry>>,
     history: Arc<Mutex<History>>,
     controllers: Arc<Mutex<HashMap<String, Controller>>>,
     live_bytes: Arc<Mutex<HashMap<String, (u64, u64)>>>,
@@ -118,7 +118,7 @@ impl DaemonBackend {
             manager,
             conf,
             state: DaemonState {
-                registry: Arc::new(Registry::load()),
+                registry: Arc::new(Mutex::new(Registry::load())),
                 history: Arc::new(Mutex::new(history)),
                 controllers: Arc::new(Mutex::new(HashMap::new())),
                 live_bytes: Arc::new(Mutex::new(HashMap::new())),
@@ -181,7 +181,9 @@ impl DaemonBackend {
             started_at: iso_now(),
             updated_at: iso_now(),
         };
-        let _ = self.state.registry.add(&entry);
+        let mut registry = self.state.registry.lock().await;
+        let _ = registry.add(&entry);
+        drop(registry);
 
         let state = self.state.clone();
         let forwarder_id = id.clone();
@@ -254,7 +256,8 @@ impl DaemonBackend {
     async fn status(&self, needle: &str) -> Response {
         let controllers = self.state.controllers.lock().await;
         let live = self.state.live_bytes.lock().await;
-        match self.state.registry.by_id_or_url(needle) {
+        let registry = self.state.registry.lock().await;
+        match registry.by_id_or_url(needle) {
             Some(entry) => Response::Status {
                 download: Some(to_info(entry, &controllers, live.get(&entry.id).copied())),
             },
@@ -279,7 +282,8 @@ impl DaemonBackend {
     async fn current_snapshot(&self) -> Vec<DownloadInfo> {
         let controllers = self.state.controllers.lock().await;
         let live = self.state.live_bytes.lock().await;
-        snapshot_info(&self.state.registry.entries, &controllers, &live)
+        let registry = self.state.registry.lock().await;
+        snapshot_info(&registry.entries, &controllers, &live)
     }
 }
 
@@ -366,7 +370,8 @@ async fn emit_snapshot(state: &DaemonState, id: &str, total: u64, done: u64, fin
     } else {
         live.insert(id.to_string(), (total, done));
     }
-    let snapshot = snapshot_info(&state.registry.entries, &controllers, &live);
+    let registry = state.registry.lock().await;
+    let snapshot = snapshot_info(&registry.entries, &controllers, &live);
     let _ = state.bus.send(snapshot);
 }
 
@@ -399,10 +404,12 @@ async fn complete_download(
             (EntryStatus::Failed, None, None, None)
         }
     };
-    let _ = state.registry.update(&entry.id, |entry| {
+    let mut registry = state.registry.lock().await;
+    let _ = registry.update(&entry.id, |entry| {
         entry.status = status;
         entry.updated_at = iso_now();
     });
+    drop(registry);
     let _ = state.history.lock().await.record(&HistoryEntry {
         id: entry.id.clone(),
         url: entry.url.clone(),

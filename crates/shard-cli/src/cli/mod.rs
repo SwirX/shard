@@ -1,6 +1,9 @@
 pub mod control;
+pub mod format;
+pub mod help;
 pub mod keys;
 pub mod lines;
+pub mod live;
 pub mod notify;
 pub mod render;
 pub mod state;
