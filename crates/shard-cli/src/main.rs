@@ -118,6 +118,14 @@ enum Command {
         )]
         file: PathBuf,
     },
+    Completions {
+        #[arg(
+            value_name = "SHELL",
+            help = "shell to generate for: bash, fish, zsh or powershell",
+            long_help = "shell to generate for: bash, fish, zsh or powershell\n\nExample: shard completions fish > ~/.config/fish/completions/shard.fish"
+        )]
+        shell: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -271,6 +279,7 @@ auth: resolve_auth(auth.as_deref(), &conf),
         Command::Resume { id } => resume_cli(&id).await?,
         Command::History => history_cli()?,
         Command::Redo { id_or_url } => redo_cli(&id_or_url).await?,
+        Command::Completions { shell } => completions_cli(&shell)?,
         Command::Daemon { verbose } => {
             let _ = verbose;
             daemon::run().await?;
@@ -676,6 +685,17 @@ async fn redo_cli(id_or_url: &str) -> anyhow::Result<()> {
         mirrors: conf.download.mirrors.clone(),
     };
     run_download_cli(opts, style, Some(row.id.clone())).await
+}
+
+/// `shard completions <shell>`: render a completion script to stdout.
+fn completions_cli(name: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    let shell = crate::cli::completions::Shell::parse(name)
+        .ok_or_else(|| anyhow::anyhow!("unsupported shell {name:?}; use bash, fish, zsh or powershell"))?;
+    let mut stdout = std::io::stdout().lock();
+    crate::cli::completions::generate(&mut stdout, shell)?;
+    stdout.flush()?;
+    Ok(())
 }
 
 fn clipboard_url() -> anyhow::Result<String> {
