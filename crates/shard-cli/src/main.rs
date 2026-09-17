@@ -140,9 +140,13 @@ enum Command {
         )]
         file: PathBuf,
     },
-    Help {
+Help {
         /// Show help for a specific subcommand.
         command: Option<String>,
+    },
+    Resolve {
+        #[arg(value_name = "URL", help = "show where a URL actually points after redirects")]
+        url: String,
     },
 }
 
@@ -325,6 +329,7 @@ auth: resolve_auth(auth.as_deref(), &conf),
                 }
             }
         }
+        Command::Resolve { url } => resolve_cli(&url).await?,
     }
     Ok(())
 }
@@ -395,6 +400,24 @@ async fn batch_cli(file: &std::path::Path) -> anyhow::Result<()> {
         anyhow::bail!("{failed} of {} downloads failed", list.entries.len());
     }
     Ok(())
+}
+
+async fn resolve_cli(url: &str) -> anyhow::Result<()> {
+    let socket = daemon::control_socket_path();
+    let mut client = shard_socket::Client::connect(&socket).await.map_err(|err| {
+        anyhow::anyhow!("no daemon on {} ({}); start `shard daemon` first", socket.display(), err)
+    })?;
+    match client.request(&shard_rpc::Request::Resolve { url: url.to_string() }).await? {
+        shard_rpc::Response::Resolved { original, resolved_url, content_length } => {
+            println!("{original}");
+            println!("  -> {resolved_url} ({content_length} bytes)");
+            Ok(())
+        }
+        shard_rpc::Response::Error { code, message } => {
+            anyhow::bail!("daemon refused to resolve ({code}): {message}")
+        }
+        _ => anyhow::bail!("daemon returned an unexpected response"),
+    }
 }
 
 async fn resume_cli(id: &str) -> anyhow::Result<()> {
