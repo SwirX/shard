@@ -2,7 +2,7 @@ use crate::cli::style::{ColorChoice, Style};
 use clap::{Parser, Subcommand, ValueEnum};
 use shard_core::engine::{DownloadManager, DownloadOptions, RateLimiter};
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -97,6 +97,17 @@ enum Command {
         id: String,
     },
     History,
+    Open {
+        #[arg(value_name = "ID|URL", help = "open a finished download with the desktop opener")]
+        id_or_url: String,
+    },
+    Verify {
+        #[arg(
+            value_name = "ID|URL",
+            help = "re-hash a finished download and compare against its stored manifest"
+        )]
+        id_or_url: String,
+    },
     Redo {
         #[arg(value_name = "ID|URL")]
         id_or_url: String,
@@ -263,6 +274,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Resume { id } => resume_cli(&id).await?,
         Command::History => history_cli()?,
         Command::Redo { id_or_url } => redo_cli(&id_or_url).await?,
+        Command::Open { id_or_url } => open_cli(&id_or_url)?,
+        Command::Verify { id_or_url } => verify_cli(&id_or_url)?,
         Command::Daemon { verbose } => {
             let _ = verbose;
             daemon::run().await?;
@@ -686,6 +699,74 @@ async fn redo_cli(id_or_url: &str) -> anyhow::Result<()> {
     run_download_cli(opts, style, Some(row.id.clone())).await
 }
 
+fn finished_path(entry: &registry::Entry) -> PathBuf {
+    entry.final_dest.clone().unwrap_or_else(|| entry.dest.clone())
+}
+
+/// `shard open <id|url>`: hand the finished file to the desktop opener.
+fn open_cli(id_or_url: &str) -> anyhow::Result<()> {
+    let store = registry::Registry::load();
+    let entry = store
+        .by_id_or_url(id_or_url)
+        .ok_or_else(|| anyhow::anyhow!("no download matches {id_or_url:?}"))?;
+    let path = finished_path(entry);
+    if !path.exists() {
+        anyhow::bail!("download target does not exist: {}", path.display());
+    }
+    let status = std::process::Command::new("xdg-open").arg(&path).status()?;
+    if !status.success() {
+        anyhow::bail!("xdg-open exited with {status}");
+    }
+    Ok(())
+}
+
+/// `shard verify <id|url>`: re-hash the finished file and compare it against
+/// the sha256 recorded in the sidecar manifest.
+fn verify_cli(id_or_url: &str) -> anyhow::Result<()> {
+    let store = registry::Registry::load();
+    let entry = store
+        .by_id_or_url(id_or_url)
+        .ok_or_else(|| anyhow::anyhow!("no download matches {id_or_url:?}"))?;
+    let path = finished_path(entry);
+    verify_payload(&path)
+}
+
+/// Re-hash `path` and report whether it matches the manifest's recorded hash.
+fn verify_payload(path: &Path) -> anyhow::Result<()> {
+    let manifest = shard_core::engine::manifest::Manifest::load(path)?
+        .ok_or_else(|| anyhow::anyhow!("no sidecar manifest for {}", path.display()))?;
+    let stored = manifest
+        .integrity
+        .sha256
+        .ok_or_else(|| anyhow::anyhow!("the manifest records no integrity hash"))?;
+    let actual = hash_file_hex(path)?;
+    if actual == stored {
+        println!("verify ok: {} ({})", path.display(), &actual[..16]);
+        Ok(())
+    } else {
+        anyhow::bail!(
+            "verify failed: manifest has {} but the file hashes to {}",
+            &stored[..16],
+            &actual[..16]
+        )
+    }
+}
+
+fn hash_file_hex(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = shard_core::engine::verify::Sha256Hasher::new();
+    let mut buffer = vec![0u8; 256 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher.finish_hex())
+}
+
 fn clipboard_url() -> anyhow::Result<String> {
     let candidates = [
         ("wl-paste", &["wl-paste", "--no-newline"][..]),
@@ -775,4 +856,70 @@ fn show_config() -> anyhow::Result<()> {
     println!("  resume = {}", d.resume);
     println!("use `shard config set <key> <value>` to change one setting");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{hash_file_hex, verify_payload};
+    use shard_core::engine::manifest::{
+        ChunkEntry, ManifestTemplate, RemoteSnapshot,
+    };
+
+    fn write_manifest(path: &std::path::Path, sha: String) {
+        let template = ManifestTemplate {
+            url: "https://example.com/v.bin".into(),
+            final_url: "https://example.com/v.bin".into(),
+            filename: "v.bin".into(),
+            remote: RemoteSnapshot {
+                size: 11,
+                etag: None,
+                last_modified: None,
+            },
+            chunk_size: 11,
+        };
+        let chunks = vec![ChunkEntry { start: 0, end: 10, downloaded: 11 }];
+        template
+            .into_manifest(chunks, Some(sha))
+            .save_atomic(path)
+            .unwrap();
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn verify_passes_when_the_file_matches_the_manifest() {
+        let dir = scratch("shard-verify-ok");
+        let file = dir.join("v.bin");
+        std::fs::write(&file, b"hello world").unwrap();
+        let sha = hash_file_hex(&file).unwrap();
+        write_manifest(&file, sha.clone());
+        verify_payload(&file).expect("matching hash verifies");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_fails_on_a_tampered_file() {
+        let dir = scratch("shard-verify-bad");
+        let file = dir.join("v.bin");
+        std::fs::write(&file, b"hello world").unwrap();
+        let sha = hash_file_hex(&file).unwrap();
+        write_manifest(&file, sha.clone());
+        std::fs::write(&file, b"hello world!").unwrap();
+        assert!(verify_payload(&file).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_reports_a_missing_manifest() {
+        let dir = scratch("shard-verify-nomanifest");
+        let file = dir.join("v.bin");
+        std::fs::write(&file, b"hello world").unwrap();
+        assert!(verify_payload(&file).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
