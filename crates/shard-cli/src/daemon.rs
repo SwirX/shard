@@ -93,6 +93,14 @@ struct DaemonBackend {
 
 impl DaemonBackend {
     fn new(manager: DownloadManager, conf: Config) -> anyhow::Result<Self> {
+        Self::assemble(manager, conf, UrlCache::with_default_ttl())
+    }
+
+    fn assemble(
+        manager: DownloadManager,
+        conf: Config,
+        url_cache: UrlCache,
+    ) -> anyhow::Result<Self> {
         let history = History::open()?;
         let (bus, _) = broadcast::channel(128);
         let global_limit = (conf.download.global_rate_limit > 0)
@@ -109,7 +117,7 @@ impl DaemonBackend {
                 bus,
             },
             resolver: RemoteResolver::new()?,
-            url_cache: UrlCache::with_default_ttl(),
+            url_cache,
         })
     }
 
@@ -439,5 +447,119 @@ fn expand_tilde(path: &str) -> PathBuf {
         PathBuf::from(home).join(rest)
     } else {
         PathBuf::from(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const RESOLVE_BODY: &str = "012345678";
+
+    /// Redirecting HTTP server: `/src` bounces to `/final`, which serves a
+    /// fixed body with a known content length. Counts every accepted socket.
+    struct SlimServer {
+        addr: String,
+        hits: Arc<AtomicUsize>,
+    }
+
+    impl SlimServer {
+        fn spawn() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let counter = hits.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { break };
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    respond(&mut stream);
+                }
+            });
+            Self {
+                addr: addr.to_string(),
+                hits,
+            }
+        }
+
+        fn url(&self, path: &str) -> String {
+            format!("http://{}{path}", self.addr)
+        }
+
+        fn request_count(&self) -> usize {
+            self.hits.load(Ordering::SeqCst)
+        }
+    }
+
+    fn respond(stream: &mut TcpStream) {
+        let mut buf = [0u8; 2048];
+        let Ok(n) = stream.read(&mut buf) else { return };
+        let request = String::from_utf8_lossy(&buf[..n]);
+        let path = request
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or("/");
+        let response = match path {
+            "/src" => {
+                "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            }
+            "/final" => format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{RESOLVE_BODY}",
+                RESOLVE_BODY.len()
+            ),
+            _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_string(),
+        };
+        let _ = stream.write_all(response.as_bytes());
+    }
+
+    fn assert_resolved(response: &Response, server: &SlimServer) {
+        match response {
+            Response::Resolved {
+                original,
+                resolved_url,
+                content_length,
+            } => {
+                assert_eq!(original, &server.url("/src"));
+                assert_eq!(resolved_url, &server.url("/final"));
+                assert_eq!(*content_length, RESOLVE_BODY.len() as u64);
+            }
+            other => panic!("expected a resolved reply, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_resolve_misses_then_hits_then_refreshes_after_expiry() {
+        unsafe { std::env::set_var("XDG_DATA_HOME", "/tmp/opencode/shard-daemon-resolve-test") };
+        let server = SlimServer::spawn();
+        let cache = UrlCache::new(Duration::from_millis(150));
+        let backend =
+            DaemonBackend::assemble(DownloadManager::new().unwrap(), Config::default(), cache)
+                .unwrap();
+
+        // A cold cache is a miss: the resolver talks to the remote.
+        let first = backend.resolve_url(&server.url("/src")).await;
+        assert_resolved(&first, &server);
+        let after_miss = server.request_count();
+        assert!(after_miss > 0);
+
+        // A warm cache is a hit: the reply is served without new requests.
+        let second = backend.resolve_url(&server.url("/src")).await;
+        assert_eq!(second, first);
+        assert_eq!(server.request_count(), after_miss);
+
+        // Once the entry ages past its TTL the daemon resolves again.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let third = backend.resolve_url(&server.url("/src")).await;
+        assert_eq!(third, first);
+        assert!(
+            server.request_count() > after_miss,
+            "an expired cache entry must be refreshed from the remote"
+        );
     }
 }
