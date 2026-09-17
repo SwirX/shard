@@ -1312,6 +1312,7 @@ dependencies = [
  "cbc",
  "futures-util",
  "http",
+ "libc",
  "quick-xml",
  "reqwest",
  "serde",

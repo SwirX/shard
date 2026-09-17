@@ -20,6 +20,8 @@ pub enum DownloadError {
     ChunksFailed(usize),
     #[error("download cancelled by user")]
     Canceled,
+    #[error("insufficient disk space: {reason}")]
+    InsufficientDiskSpace { reason: String },
     #[error("serialization error: {0}")]
     Json(#[from] serde_json::Error),
 }

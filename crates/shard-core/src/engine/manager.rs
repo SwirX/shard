@@ -221,14 +221,23 @@ async fn run_download_one(
     progress_tx: &Option<mpsc::Sender<ProgressEvent>>,
     url: &str,
 ) -> DownloadResult<DownloadOutcome> {
+    // Preflight: refuse to start when the target filesystem is critically low.
+    let target_dir = if options.dest_path.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        &options.dest_path
+    };
+    super::disk::check_headroom(target_dir)?;
+
     let remote = Arc::new(resolver.resolve(url).await?);
-    let dest_path = resolve_destination(options, &remote);
+    let mut dest_path = resolve_destination(options, &remote);
     let stream_client = client.clone();
 
-    if !remote.accepts_ranges {
+    if !remote.accepts_ranges || remote.size.is_none() {
+        dest_path = auto_rename_if_present(&dest_path, false);
         remove_sidecar(&dest_path);
         let writer = Arc::new(PositionalWriter::open(&dest_path)?);
-        return run_single_stream(
+        let single = run_single_stream(
             &stream_client,
             writer,
             &remote,
@@ -238,14 +247,26 @@ async fn run_download_one(
             progress_tx,
         )
         .await;
+        if single.is_err() {
+            remove_sidecar(&dest_path);
+            let _ = std::fs::remove_file(&dest_path);
+        }
+        return single;
     }
 
-    let resumed = prepare_resume(options, &remote, &dest_path)?;
+    // A ranges-negotiating source always discloses the total via
+    // Content-Range, so the size is guaranteed to be present here.
+    let size = remote.known_size()?;
+    let resumed = prepare_resume(options, &remote, size, &dest_path)?;
+    if resumed.is_none() {
+        // Fresh download: step aside when the destination is already taken.
+        dest_path = auto_rename_if_present(&dest_path, false);
+    }
 
-    let (plan, effective_chunk_size) = build_plan(options, &remote, &dest_path, resumed.as_ref());
+    let (plan, effective_chunk_size) = build_plan(options, size, &dest_path, resumed.as_ref());
     if let Some(tx) = progress_tx {
         let _ = tx.try_send(ProgressEvent::Start {
-            total: remote.size,
+            total: size,
             chunk_size: effective_chunk_size,
         });
     }
@@ -253,9 +274,9 @@ async fn run_download_one(
     let plan = Arc::new(plan);
     let dispatcher = Arc::new(crate::engine::dispatch::ChunkDispatcher::new(plan));
     let writer = Arc::new(open_writer(&dest_path, resumed.is_some())?);
-    writer.preallocate(remote.size)?;
+    writer.preallocate(size)?;
 
-    let template = manifest_template(options, &remote, &dest_path, effective_chunk_size);
+    let template = manifest_template(options, &remote, &dest_path, effective_chunk_size, size);
     let checkpoint = CheckpointGuard::spawn(
         &dest_path,
         template,
@@ -283,7 +304,7 @@ async fn run_download_one(
             checkpoint.finish().await?;
             Ok(DownloadOutcome {
                 final_url: remote.final_url.clone(),
-                size: remote.size,
+                size,
                 sha256: String::new(),
                 dest_path,
                 status: OutcomeStatus::Cancelled,
@@ -295,7 +316,7 @@ async fn run_download_one(
             checkpoint.finish().await?;
             Ok(DownloadOutcome {
                 final_url: remote.final_url.clone(),
-                size: remote.size,
+                size,
                 sha256,
                 dest_path,
                 status: OutcomeStatus::Completed,
@@ -318,6 +339,13 @@ async fn run_download_one(
         }
         Err(err) => {
             checkpoint.finish().await?;
+            if resumed.is_none() {
+                // A fresh attempt that failed leaves a preallocated shell and its
+                // sidecar behind; discard both so a mirror retry starts clean
+                // instead of being stepped aside by auto-rename.
+                remove_sidecar(&dest_path);
+                let _ = std::fs::remove_file(&dest_path);
+            }
             Err(err)
         }
     }
@@ -326,6 +354,7 @@ async fn run_download_one(
 fn prepare_resume(
     options: &DownloadOptions,
     remote: &RemoteMetadata,
+    remote_size: u64,
     dest: &Path,
 ) -> DownloadResult<Option<Manifest>> {
     if !options.resume {
@@ -340,7 +369,7 @@ fn prepare_resume(
         Err(_) => return Ok(None),
     };
     let current = RemoteSnapshot {
-        size: remote.size,
+        size: remote_size,
         etag: remote.etag.clone(),
         last_modified: remote.last_modified.clone(),
     };
@@ -352,7 +381,7 @@ fn prepare_resume(
 
 fn build_plan(
     options: &DownloadOptions,
-    remote: &RemoteMetadata,
+    remote_size: u64,
     dest: &Path,
     resumed: Option<&Manifest>,
 ) -> (ChunkPlan, u64) {
@@ -372,7 +401,7 @@ fn build_plan(
         None => {
             remove_sidecar(dest);
             (
-                ChunkPlan::build(remote.size, options.chunk_size),
+                ChunkPlan::build(remote_size, options.chunk_size),
                 options.chunk_size,
             )
         }
@@ -397,21 +426,21 @@ async fn run_single_stream(
         policy: retry_policy(options),
     };
     match download_single_stream(client, writer, controller, &spec, progress_tx).await {
-        Ok(()) => {
+        Ok(actual_size) => {
             let sha256 = hash_file(dest).await?;
-            let template = manifest_template(options, remote, dest, remote.size.max(1));
+            let template = manifest_template(options, remote, dest, actual_size.max(1), actual_size);
             let manifest = template.into_manifest(
                 vec![ChunkEntry {
                     start: 0,
-                    end: remote.size.saturating_sub(1),
-                    downloaded: remote.size,
+                    end: actual_size.saturating_sub(1),
+                    downloaded: actual_size,
                 }],
                 Some(sha256.clone()),
             );
             manifest.save_atomic(dest)?;
             Ok(DownloadOutcome {
                 final_url: remote.final_url.clone(),
-                size: remote.size,
+                size: actual_size,
                 sha256,
                 dest_path: dest.to_path_buf(),
                 status: OutcomeStatus::Completed,
@@ -419,7 +448,7 @@ async fn run_single_stream(
         }
         Err(DownloadError::Canceled) => Ok(DownloadOutcome {
             final_url: remote.final_url.clone(),
-            size: remote.size,
+            size: remote.size.unwrap_or(0),
             sha256: String::new(),
             dest_path: dest.to_path_buf(),
             status: OutcomeStatus::Cancelled,
@@ -441,6 +470,7 @@ fn manifest_template(
     remote: &RemoteMetadata,
     dest: &Path,
     chunk_size: u64,
+    remote_size: u64,
 ) -> ManifestTemplate {
     let filename = dest
         .file_name()
@@ -451,7 +481,7 @@ fn manifest_template(
         final_url: remote.final_url.clone(),
         filename,
         remote: RemoteSnapshot {
-            size: remote.size,
+            size: remote_size,
             etag: remote.etag.clone(),
             last_modified: remote.last_modified.clone(),
         },
@@ -501,6 +531,30 @@ fn resolve_destination(options: &DownloadOptions, metadata: &RemoteMetadata) -> 
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "download.bin".to_string());
     dir.join(name)
+}
+
+/// When a fresh download would land on a file that already exists, pick the
+/// next free `name (2).ext`-style sibling instead of silently clobbering it.
+/// Returns `dest` unchanged when the path is free or the caller is resuming.
+pub fn auto_rename_if_present(dest: &Path, resuming: bool) -> PathBuf {
+    if resuming || !dest.exists() {
+        return dest.to_path_buf();
+    }
+    let stem = dest.file_stem().map(|s| s.to_string_lossy().into_owned());
+    let extension = dest
+        .extension()
+        .map(|s| s.to_string_lossy().into_owned());
+    for counter in 2u32.. {
+        let renamed = match (&stem, &extension) {
+            (Some(name), Some(ext)) => dest.with_file_name(format!("{name} ({counter}).{ext}")),
+            (Some(name), None) => dest.with_file_name(format!("{name} ({counter})")),
+            _ => dest.with_file_name(format!("download ({counter}).bin")),
+        };
+        if !renamed.exists() {
+            return renamed;
+        }
+    }
+    unreachable!("counter loop always returns before exhaustion")
 }
 
 fn filetype_category(name: &str) -> &'static str {
@@ -582,6 +636,35 @@ fn hash_file_sync(path: &Path) -> DownloadResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_rename_leaves_free_and_resuming_paths_alone() {
+        let free = std::env::temp_dir().join("shard-auto-rename-free.bin");
+        let _ = std::fs::remove_file(&free);
+        assert_eq!(auto_rename_if_present(&free, false), free);
+        let occupied = std::env::temp_dir().join("shard-auto-rename-occupied.bin");
+        std::fs::write(&occupied, b"x").unwrap();
+        assert_eq!(auto_rename_if_present(&occupied, true), occupied);
+        let _ = std::fs::remove_file(&occupied);
+    }
+
+    #[test]
+    fn auto_rename_steps_aside_on_collision_with_a_counter() {
+        let dir = std::env::temp_dir();
+        let existing = dir.join("shard-collide-video (2).mp4");
+        let original = dir.join("shard-collide-video.mp4");
+        std::fs::write(&original, b"old").unwrap();
+        std::fs::write(&existing, b"old too").unwrap();
+        let renamed = auto_rename_if_present(&original, false);
+        assert_ne!(renamed, original);
+        assert_eq!(
+            renamed,
+            dir.join("shard-collide-video (3).mp4"),
+            "counter should skip past occupied names"
+        );
+        let _ = std::fs::remove_file(&original);
+        let _ = std::fs::remove_file(&existing);
+    }
     use crate::engine::manifest::{ChunkEntry, ManifestTemplate, RemoteSnapshot, sidecar_path};
     use crate::engine::test_server::handler::ServerFeatures;
     use crate::engine::test_server::{TestServer, deterministic_body, expected_sha256, handler};
@@ -804,7 +887,7 @@ mod tests {
         };
         let metadata = RemoteMetadata {
             final_url: "http://x/file.bin".into(),
-            size: 10,
+            size: Some(10),
             etag: None,
             last_modified: None,
             accepts_ranges: true,
@@ -848,7 +931,7 @@ mod tests {
         };
         let metadata = RemoteMetadata {
             final_url: "http://x/movie.mp4".into(),
-            size: 10,
+            size: Some(10),
             etag: None,
             last_modified: None,
             accepts_ranges: true,
@@ -1092,6 +1175,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unknown_content_length_streams_until_eof() {
+        let body = deterministic_body(3 * 1024 * 1024, 8203);
+        let server = TestServer::spawn_with(
+            body.clone(),
+            handler::ServerFeatures {
+                ranges: handler::RangesMode::None,
+                hide_content_length: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        let dest = std::env::temp_dir().join("shard-unknown-length.bin");
+        let manager = DownloadManager::new().unwrap();
+
+        let outcome = manager
+            .download(
+                &DownloadOptions {
+                    url: server.url(),
+                    dest_path: dest.clone(),
+                    chunk_size: 512 * 1024,
+                    connections: 4,
+                    max_attempts: 3,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.status, OutcomeStatus::Completed);
+        assert_eq!(outcome.size, body.len() as u64);
+        assert_eq!(outcome.sha256, expected_sha256(&body));
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        let _ = std::fs::remove_file(&dest);
+        let _ = std::fs::remove_file(sidecar_path(&dest));
+    }
+
+    #[tokio::test]
+    async fn hidden_length_with_ranges_recovers_size_from_content_range() {
+        let body = deterministic_body(2 * 1024 * 1024, 5555);
+        let server = TestServer::spawn_with(
+            body.clone(),
+            handler::ServerFeatures {
+                ranges: handler::RangesMode::Full,
+                hide_content_length: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        let dest = std::env::temp_dir().join("shard-hidden-length-ranges.bin");
+        let manager = DownloadManager::new().unwrap();
+
+        let outcome = manager
+            .download(
+                &DownloadOptions {
+                    url: server.url(),
+                    dest_path: dest.clone(),
+                    chunk_size: 256 * 1024,
+                    connections: 4,
+                    max_attempts: 3,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.status, OutcomeStatus::Completed);
+        assert_eq!(outcome.size, body.len() as u64);
+        assert_eq!(outcome.sha256, expected_sha256(&body));
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        let _ = std::fs::remove_file(&dest);
+        let _ = std::fs::remove_file(sidecar_path(&dest));
+    }
+
+    #[tokio::test]
     async fn paused_download_resumes_cleanly_and_completes() {
         let body = deterministic_body(2 * 1024 * 1024, 4242);
         let server = TestServer::spawn_with(
@@ -1168,5 +1327,92 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), body);
         let _ = std::fs::remove_file(&dest);
         let _ = std::fs::remove_file(sidecar_path(&dest));
+    }
+
+    #[tokio::test]
+    async fn fresh_download_steps_aside_when_the_destination_exists() {
+        let body = deterministic_body(2 * 1024 * 1024, 5150);
+        let server = TestServer::spawn_with(
+            body.clone(),
+            handler::ServerFeatures {
+                ranges: handler::RangesMode::None,
+                ..Default::default()
+            },
+        )
+        .await;
+        let dest = std::env::temp_dir().join("shard-collision.bin");
+        let renamed = std::env::temp_dir().join("shard-collision (2).bin");
+        let _ = std::fs::remove_file(&dest);
+        let _ = std::fs::remove_file(&renamed);
+        std::fs::write(&dest, b"pre-existing payload").unwrap();
+
+        let manager = DownloadManager::new().unwrap();
+        let outcome = manager
+            .download(
+                &DownloadOptions {
+                    url: server.url(),
+                    dest_path: dest.clone(),
+                    chunk_size: 512 * 1024,
+                    connections: 4,
+                    max_attempts: 3,
+                    resume: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Pre-existing bytes untouched, the fresh download landed next door.
+        assert_eq!(std::fs::read(&dest).unwrap(), b"pre-existing payload");
+        assert_eq!(outcome.dest_path, renamed);
+        assert_eq!(std::fs::read(&renamed).unwrap(), body);
+        assert_eq!(outcome.sha256, expected_sha256(&body));
+        let _ = std::fs::remove_file(&dest);
+        let _ = std::fs::remove_file(&renamed);
+        let _ = std::fs::remove_file(sidecar_path(&renamed));
+    }
+
+    #[tokio::test]
+    async fn chunked_download_also_steps_aside_on_a_collision() {
+        let body = deterministic_body(2 * 1024 * 1024, 9939);
+        let server = TestServer::spawn_with(
+            body.clone(),
+            handler::ServerFeatures {
+                ranges: handler::RangesMode::Full,
+                ..Default::default()
+            },
+        )
+        .await;
+        let dest = std::env::temp_dir().join("shard-chunked-collision.bin");
+        let renamed = std::env::temp_dir().join("shard-chunked-collision (2).bin");
+        let _ = std::fs::remove_file(&dest);
+        let _ = std::fs::remove_file(&renamed);
+        std::fs::write(&dest, b"pre-existing payload").unwrap();
+
+        let manager = DownloadManager::new().unwrap();
+        let outcome = manager
+            .download(
+                &DownloadOptions {
+                    url: server.url(),
+                    dest_path: dest.clone(),
+                    chunk_size: 256 * 1024,
+                    connections: 4,
+                    max_attempts: 3,
+                    resume: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read(&dest).unwrap(), b"pre-existing payload");
+        assert_eq!(outcome.dest_path, renamed);
+        assert_eq!(std::fs::read(&renamed).unwrap(), body);
+        assert_eq!(outcome.sha256, expected_sha256(&body));
+        let _ = std::fs::remove_file(&dest);
+        let _ = std::fs::remove_file(&renamed);
+        let _ = std::fs::remove_file(sidecar_path(&renamed));
     }
 }
