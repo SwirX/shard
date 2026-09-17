@@ -9,7 +9,8 @@ use tokio::sync::mpsc;
 
 pub struct SingleStreamSpec {
     pub url: String,
-    pub size: u64,
+    /// Total byte count when known; `None` streams until the source closes.
+    pub size: Option<u64>,
     pub policy: RetryPolicy,
 }
 
@@ -19,25 +20,25 @@ pub async fn download_single_stream(
     controller: &Controller,
     spec: &SingleStreamSpec,
     progress_tx: &Option<mpsc::Sender<ProgressEvent>>,
-) -> DownloadResult<()> {
-    let chunk_size = spec.size.max(1);
+) -> DownloadResult<u64> {
+    let chunk_size = spec.size.unwrap_or(0).max(1);
     if let Some(tx) = progress_tx {
         let _ = tx.try_send(ProgressEvent::Start {
-            total: spec.size,
+            total: spec.size.unwrap_or(0),
             chunk_size,
         });
     }
     let mut failures = 0u32;
     loop {
         match attempt_single_stream(http, writer.clone(), controller, spec, progress_tx).await {
-            Ok(()) => {
+            Ok(written) => {
                 if let Some(tx) = progress_tx {
                     let _ = tx.try_send(ProgressEvent::ChunkComplete {
                         worker: 0,
                         index: 0,
                     });
                 }
-                return Ok(());
+                return Ok(written);
             }
             Err(err) if controller.is_cancelled() => return Err(err),
             Err(_) if failures < spec.policy.max_attempts.saturating_sub(1) => {
@@ -57,7 +58,7 @@ async fn attempt_single_stream(
     controller: &Controller,
     spec: &SingleStreamSpec,
     progress_tx: &Option<mpsc::Sender<ProgressEvent>>,
-) -> DownloadResult<()> {
+) -> DownloadResult<u64> {
     let response = http.get(&spec.url).send().await?;
     if response.status() == http::StatusCode::PARTIAL_CONTENT
         || response.headers().contains_key(http::header::CONTENT_RANGE)
@@ -82,7 +83,7 @@ async fn attempt_single_stream(
         }
     }
     flush(&writer, &mut buffer, &mut written, progress_tx).await?;
-    Ok(())
+    Ok(written)
 }
 
 async fn flush(

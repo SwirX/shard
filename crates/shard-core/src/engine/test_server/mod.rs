@@ -1,6 +1,7 @@
 pub mod handler;
 
 use handler::{ServerFeatures, serve};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::net::TcpListener;
@@ -10,6 +11,7 @@ pub struct TestServer {
     pub body: Vec<u8>,
     pub etag: String,
     requests: Arc<AtomicUsize>,
+    last_request_headers: Arc<std::sync::Mutex<HashMap<String, String>>>,
 }
 
 impl TestServer {
@@ -24,14 +26,17 @@ impl TestServer {
         let body_clone = body.clone();
         let etag_clone = etag.clone();
         let requests = Arc::new(AtomicUsize::new(0));
+        let last_request_headers = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let mut features = features;
         features.requests = Arc::clone(&requests);
+        features.last_request_headers = Arc::clone(&last_request_headers);
         tokio::spawn(serve(listener, body_clone, etag_clone, features));
         Self {
             addr,
             body,
             etag,
             requests,
+            last_request_headers,
         }
     }
 
@@ -41,6 +46,16 @@ impl TestServer {
 
     pub fn request_count(&self) -> usize {
         self.requests.load(Ordering::SeqCst)
+    }
+
+    /// Headers of the most recent request, lowercased names; `None` when the
+    /// server has served no request yet.
+    pub fn last_request_header(&self, name: &str) -> Option<String> {
+        self.last_request_headers
+            .lock()
+            .unwrap()
+            .get(name)
+            .cloned()
     }
 }
 

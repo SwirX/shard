@@ -1,5 +1,6 @@
 pub mod checkpoint;
 pub mod control;
+pub mod disk;
 pub mod dispatch;
 pub mod error;
 pub mod http;
@@ -9,6 +10,7 @@ pub mod metadata;
 pub mod planner;
 pub mod progress;
 pub mod rate;
+pub mod resolution;
 pub mod retry;
 pub mod sockets;
 pub mod stream;

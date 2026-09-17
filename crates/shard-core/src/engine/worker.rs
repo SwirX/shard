@@ -167,7 +167,7 @@ impl WorkerPool {
                 url: self.metadata.final_url.clone(),
             });
         }
-        validate_content_range(response.headers(), start, end, self.metadata.size)?;
+        validate_content_range(response.headers(), start, end, self.metadata.known_size()?)?;
 
         let mut stream = response.bytes_stream();
         let mut written = 0u64;

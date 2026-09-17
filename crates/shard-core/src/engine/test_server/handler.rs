@@ -27,9 +27,15 @@ pub struct ServerFeatures {
     pub content_disposition: Option<String>,
     pub requests: Arc<std::sync::atomic::AtomicUsize>,
     pub ranges: RangesMode,
+    /// When set, 200 responses omit `Content-Length`, simulating a source
+    /// whose content length is unknown (the body is delimited by EOF).
+    pub hide_content_length: bool,
     /// When set, every non-HEAD request answers with this status and an empty
     /// body, proving how the engine reports a failing GET.
     pub get_status: Option<u16>,
+    /// Best-effort capture of the request headers (lowercased name -> value)
+    /// of the most recent connection, for asserting round-tripped headers.
+    pub last_request_headers: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl Default for ServerFeatures {
@@ -42,7 +48,9 @@ impl Default for ServerFeatures {
             content_disposition: None,
             requests: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             ranges: RangesMode::Full,
+            hide_content_length: false,
             get_status: None,
+            last_request_headers: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -90,6 +98,17 @@ async fn handle_connection(
     features
         .requests
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    {
+        let mut captured = features.last_request_headers.lock().unwrap();
+        captured.clear();
+        for line in text.lines().skip(1) {
+            if let Some((name, value)) = line.split_once(':') {
+                captured.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+            } else if line.trim().is_empty() {
+                break;
+            }
+        }
+    }
     let header = |name: &str| -> Option<String> {
         text.lines()
             .find(|line| {
@@ -129,6 +148,7 @@ async fn handle_connection(
         body.len(),
         etag,
         features.content_disposition.as_deref(),
+        features.hide_content_length,
     );
     let _ = socket.write_all(&head_bytes).await;
 
@@ -213,19 +233,27 @@ fn build_response_head(
     body_len: usize,
     etag: &str,
     content_disposition: Option<&str>,
+    hide_content_length: bool,
 ) -> Vec<u8> {
     let _ = is_head;
-    let (status, content_length, content_range) = match range {
-        None => ("200 OK", body_len.to_string(), None),
+    let (status, content_range, content_length_header) = match range {
+        None => {
+            let length_header = if hide_content_length {
+                String::new()
+            } else {
+                format!("Content-Length: {body_len}\r\n")
+            };
+            ("200 OK", None, length_header)
+        }
         Some((0, 0)) => (
             "206 Partial Content",
-            "1".to_string(),
             Some("0-0".to_string()),
+            "Content-Length: 1\r\n".to_string(),
         ),
         Some((start, end)) => (
             "206 Partial Content",
-            (end - start + 1).to_string(),
             Some(format!("{start}-{end}")),
+            format!("Content-Length: {}\r\n", end - start + 1),
         ),
     };
     let range_header = content_range
@@ -236,7 +264,7 @@ fn build_response_head(
         .map(|value| format!("Content-Disposition: {value}\r\n"))
         .unwrap_or_default();
     format!(
-        "HTTP/1.1 {status}\r\nContent-Length: {content_length}\r\n{range_header}Accept-Ranges: bytes\r\nETag: {etag}\r\nLast-Modified: Wed, 01 Jul 2026 12:00:00 GMT\r\n{disposition_header}Connection: close\r\n\r\n"
+        "HTTP/1.1 {status}\r\n{content_length_header}{range_header}Accept-Ranges: bytes\r\nETag: {etag}\r\nLast-Modified: Wed, 01 Jul 2026 12:00:00 GMT\r\n{disposition_header}Connection: close\r\n\r\n"
     )
     .into_bytes()
 }

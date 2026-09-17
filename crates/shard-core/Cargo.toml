@@ -16,6 +16,8 @@ url = "2"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.10"
+libc = "0.2"
 thiserror = "2"
 aes = { workspace = true }
 cbc = { workspace = true }
+quick-xml = { workspace = true }

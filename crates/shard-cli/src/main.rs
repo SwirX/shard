@@ -2,7 +2,7 @@ use crate::cli::style::{ColorChoice, Style};
 use clap::{Parser, Subcommand, ValueEnum};
 use shard_core::engine::{DownloadManager, DownloadOptions, RateLimiter};
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -17,11 +17,18 @@ mod registry;
 #[command(
     name = "shard",
     version,
-    about = "Native concurrent HTTP range download engine"
+    about = "Native concurrent HTTP range download engine",
+    disable_help_subcommand = true
 )]
 struct Cli {
     #[command(subcommand)]
     command: Command,
+    #[arg(
+        long,
+        global = true,
+        help = "emit machine-readable json on the list/status commands"
+    )]
+    json: bool,
 }
 
 #[derive(Subcommand)]
@@ -32,13 +39,15 @@ enum Command {
         #[arg(
             short,
             long,
-            help = "number of concurrent workers (default: config or 8)"
+            help = "number of concurrent workers (default: config or 8)",
+            long_help = "number of concurrent workers (default: config or 8)\n\nExample: shard download <url> --connections 16"
         )]
         connections: Option<usize>,
         #[arg(
             short,
             long,
-            help = "output path or directory (defaults to download dir)"
+            help = "output path or directory (defaults to download dir)",
+            long_help = "output path or directory (defaults to download dir)\n\nExample: shard download <url> -o ~/Downloads/setup.exe"
         )]
         output: Option<PathBuf>,
         #[arg(long, help = "chunk size in bytes (default: config or 8 MiB)")]
@@ -47,14 +56,16 @@ enum Command {
         max_attempts: Option<u32>,
         #[arg(
             long,
-            help = "max transfer rate in bytes per second, 0 = unlimited (default: config or 0)"
+            help = "max transfer rate in bytes per second, 0 = unlimited (default: config or 0)",
+            long_help = "max transfer rate in bytes per second, 0 = unlimited (default: config or 0)\nAccepts suffixes K, M, G.\n\nExample: shard download <url> --limit 8M"
         )]
         limit: Option<u64>,
         #[arg(
             long,
             num_args = 0..=1,
             default_missing_value = "true",
-            help = "prefer Nerd Font eyecandy over TTY-safe hash glyphs (overrides shard.conf)"
+            help = "prefer Nerd Font eyecandy over TTY-safe hash glyphs (overrides shard.conf)",
+            long_help = "prefer Nerd Font eyecandy over TTY-safe hash glyphs (overrides shard.conf)\n\nExample: shard download <url> --eyecandy"
         )]
         eyecandy: Option<bool>,
         #[arg(long, value_enum, help = "colorize output (overrides shard.conf)")]
@@ -67,6 +78,23 @@ enum Command {
         via_daemon: bool,
         #[arg(long, help = "download inline even if a daemon is running")]
         inline: bool,
+        #[arg(
+            long,
+            help = "proxy url for this download (overrides shard.conf proxy)"
+        )]
+        proxy: Option<String>,
+        #[arg(
+            long,
+            value_name = "USER[:PASS]",
+            help = "basic credentials for this download (overrides shard.conf auth_user/auth_password)"
+        )]
+        auth: Option<String>,
+        #[arg(
+            long = "mirror",
+            value_name = "URL",
+            help = "alternate url tried when the primary transfer fails; repeatable"
+        )]
+        mirrors: Vec<String>,
     },
     Config {
         #[command(subcommand)]
@@ -86,6 +114,17 @@ enum Command {
         id: String,
     },
     History,
+    Open {
+        #[arg(value_name = "ID|URL", help = "open a finished download with the desktop opener")]
+        id_or_url: String,
+    },
+    Verify {
+        #[arg(
+            value_name = "ID|URL",
+            help = "re-hash a finished download and compare against its stored manifest"
+        )]
+        id_or_url: String,
+    },
     Redo {
         #[arg(value_name = "ID|URL")]
         id_or_url: String,
@@ -100,6 +139,22 @@ enum Command {
             help = "batch list: one address per line, `> dest` pins a destination"
         )]
         file: PathBuf,
+    },
+Help {
+        /// Show help for a specific subcommand.
+        command: Option<String>,
+    },
+    Resolve {
+        #[arg(value_name = "URL", help = "show where a URL actually points after redirects")]
+        url: String,
+    },
+    Completions {
+        #[arg(
+            value_name = "SHELL",
+            help = "shell to generate for: bash, fish, zsh or powershell",
+            long_help = "shell to generate for: bash, fish, zsh or powershell\n\nExample: shard completions fish > ~/.config/fish/completions/shard.fish"
+        )]
+        shell: String,
     },
 }
 
@@ -137,6 +192,11 @@ impl From<ColorArg> for ColorChoice {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    run(cli).await
+}
+
+async fn run(cli: Cli) -> anyhow::Result<()> {
+    let json_output = cli.json;
     match cli.command {
         Command::Config { action } => match action {
             ConfigAction::Show => show_config()?,
@@ -160,6 +220,9 @@ async fn main() -> anyhow::Result<()> {
             color,
             via_daemon,
             inline,
+            proxy,
+            auth,
+            mirrors: mirror_flags,
         } => {
             let url = match url {
                 Some(url) => url,
@@ -213,6 +276,8 @@ async fn main() -> anyhow::Result<()> {
                     }),
                 )
             };
+            let mut mirrors = conf.download.mirrors.clone();
+            mirrors.extend(mirror_flags.iter().cloned());
             let opts = DownloadOptions {
                 url,
                 dest_path,
@@ -227,11 +292,17 @@ async fn main() -> anyhow::Result<()> {
                 rate_limit_bytes_per_sec: limit.unwrap_or(conf.download.rate_limit),
                 global_limiter: (conf.download.global_rate_limit > 0)
                     .then(|| RateLimiter::new(conf.download.global_rate_limit)),
+auth: resolve_auth(auth.as_deref(), &conf),
+                cookies: Vec::new(),
+                proxy: proxy
+                    .clone()
+                    .or_else(|| non_empty(&conf.download.proxy)),
+                mirrors,
             };
             run_download_cli(opts, style, None).await?;
         }
-        Command::List => list_cli()?,
-        Command::Status { id } => status_cli(id.as_deref())?,
+        Command::List => live_list_cli(json_output).await?,
+        Command::Status { id } => status_cli(id.as_deref(), json_output)?,
         Command::Pause { id } => {
             send_control(&id, crate::cli::control::ControlCommand::Pause)?;
             println!("paused {id}");
@@ -243,11 +314,31 @@ async fn main() -> anyhow::Result<()> {
         Command::Resume { id } => resume_cli(&id).await?,
         Command::History => history_cli()?,
         Command::Redo { id_or_url } => redo_cli(&id_or_url).await?,
+        Command::Open { id_or_url } => open_cli(&id_or_url)?,
+        Command::Verify { id_or_url } => verify_cli(&id_or_url)?,
+        Command::Completions { shell } => completions_cli(&shell)?,
         Command::Daemon { verbose } => {
             let _ = verbose;
             daemon::run().await?;
         }
         Command::Batch { file } => batch_cli(&file).await?,
+        Command::Help { command } => {
+            let conf = config::Config::load()?;
+            let color_on = conf.style.color.resolves_to(std::io::stdout().is_terminal());
+            match command {
+                Some(name) => match crate::cli::help::render_subcommand_help(&name, color_on) {
+                    Some(text) => print!("{text}"),
+                    None => anyhow::bail!("unknown subcommand: {name}"),
+                },
+                None => {
+                    let text = crate::cli::help::render_help(color_on);
+                    print!("{text}");
+                    let style = crate::cli::style::Style::new(color_on, conf.style.prefer_eyecandy);
+                    print!("\n{}", crate::cli::help::examples_block(&style));
+                }
+            }
+        }
+        Command::Resolve { url } => resolve_cli(&url).await?,
     }
     Ok(())
 }
@@ -297,6 +388,10 @@ async fn batch_cli(file: &std::path::Path) -> anyhow::Result<()> {
             routing: None,
             rate_limit_bytes_per_sec: conf.download.rate_limit,
             global_limiter: global.clone(),
+            auth: resolve_auth(None, &conf),
+            cookies: Vec::new(),
+            proxy: non_empty(&conf.download.proxy),
+            mirrors: conf.download.mirrors.clone(),
         };
         println!(
             "[{}/{}] {} -> {}",
@@ -314,6 +409,24 @@ async fn batch_cli(file: &std::path::Path) -> anyhow::Result<()> {
         anyhow::bail!("{failed} of {} downloads failed", list.entries.len());
     }
     Ok(())
+}
+
+async fn resolve_cli(url: &str) -> anyhow::Result<()> {
+    let socket = daemon::control_socket_path();
+    let mut client = shard_socket::Client::connect(&socket).await.map_err(|err| {
+        anyhow::anyhow!("no daemon on {} ({}); start `shard daemon` first", socket.display(), err)
+    })?;
+    match client.request(&shard_rpc::Request::Resolve { url: url.to_string() }).await? {
+        shard_rpc::Response::Resolved { original, resolved_url, content_length } => {
+            println!("{original}");
+            println!("  -> {resolved_url} ({content_length} bytes)");
+            Ok(())
+        }
+        shard_rpc::Response::Error { code, message } => {
+            anyhow::bail!("daemon refused to resolve ({code}): {message}")
+        }
+        _ => anyhow::bail!("daemon returned an unexpected response"),
+    }
 }
 
 async fn resume_cli(id: &str) -> anyhow::Result<()> {
@@ -353,6 +466,10 @@ async fn resume_cli(id: &str) -> anyhow::Result<()> {
         rate_limit_bytes_per_sec: 0,
         global_limiter: (conf.download.global_rate_limit > 0)
             .then(|| RateLimiter::new(conf.download.global_rate_limit)),
+auth: resolve_auth(None, &conf),
+        cookies: Vec::new(),
+        proxy: non_empty(&conf.download.proxy),
+        mirrors: conf.download.mirrors.clone(),
     };
     println!(
         "relaunching {} (partial data resumes via sidecar)",
@@ -371,34 +488,43 @@ fn send_control(id: &str, command: crate::cli::control::ControlCommand) -> anyho
     Ok(())
 }
 
-fn list_cli() -> anyhow::Result<()> {
+fn list_cli(json_output: bool) -> anyhow::Result<()> {
     let store = registry::Registry::load();
     if store.entries.is_empty() {
         println!("no downloads registered yet");
         return Ok(());
     }
+    let rows: Vec<crate::cli::format::RegistryRow> = store
+        .entries
+        .iter()
+        .rev()
+        .map(crate::cli::format::registry_row)
+        .collect();
+    if json_output {
+        crate::cli::format::print_json(&rows)?;
+        return Ok(());
+    }
     println!("{:<22} {:<11} {:<7} DEST", "ID", "STATUS", "LIVE");
-    for entry in store.entries.iter().rev() {
-        let live = match crate::cli::control::probe(&registry::socket_path(&entry.id)) {
-            Some(reply) => match reply.as_str() {
-                "cancelled" | "ok" => "off".to_string(),
-                other => other.to_string(),
-            },
-            None => "-".to_string(),
-        };
-        let dest = entry.final_dest.as_ref().unwrap_or(&entry.dest);
-        println!(
-            "{:<22} {:<11} {:<7} {}",
-            entry.id,
-            entry.status,
-            live,
-            dest.display()
-        );
+    for row in rows {
+        println!("{:<22} {:<11} {:<7} {}", row.id, row.status, row.live, row.dest);
     }
     Ok(())
 }
 
-fn status_cli(id: Option<&str>) -> anyhow::Result<()> {
+async fn live_list_cli(json_output: bool) -> anyhow::Result<()> {
+    // Live tty view with progress is only meaningful on a terminal, off the
+    // registry disk path; otherwise keep the static table/json output.
+    if json_output || !std::io::stdout().is_terminal() {
+        return list_cli(json_output);
+    }
+    let style = resolve_style(None, None)?;
+    if crate::cli::live::run_live_list(style).await? {
+        return Ok(());
+    }
+    list_cli(false)
+}
+
+fn status_cli(id: Option<&str>, json_output: bool) -> anyhow::Result<()> {
     let store = registry::Registry::load();
     let needle = match id {
         Some(id) => id.to_string(),
@@ -416,17 +542,20 @@ fn status_cli(id: Option<&str>) -> anyhow::Result<()> {
     let entry = store
         .by_id_or_url(&needle)
         .ok_or_else(|| anyhow::anyhow!("no download matches {needle:?}"))?;
-    let socket = registry::socket_path(&entry.id);
-    let live = match crate::cli::control::probe(&socket) {
-        Some(reply) => format!("running ({reply})"),
-        None => "not running".to_string(),
-    };
+    if json_output {
+        crate::cli::format::print_json(&crate::cli::format::status_view(entry))?;
+        return Ok(());
+    }
     println!("id:       {}", entry.id);
     println!("url:      {}", entry.url);
     println!(
         "dest:     {}",
         entry.final_dest.as_ref().unwrap_or(&entry.dest).display()
     );
+    let live = match crate::cli::control::probe(&registry::socket_path(&entry.id)) {
+        Some(reply) => format!("running ({reply})"),
+        None => "not running".to_string(),
+    };
     println!("status:   {} ({live})", entry.status);
     println!("pid:      {}", entry.pid);
     println!("started:  {}", entry.started_at);
@@ -450,7 +579,7 @@ async fn run_download_cli(
         None => registry::new_id(),
     };
     let socket = registry::socket_path(&id);
-    let store = registry::Registry::load();
+    let mut store = registry::Registry::load();
     let entry = registry::Entry {
         id: id.clone(),
         url: opts.url.clone(),
@@ -517,6 +646,7 @@ async fn run_download_cli(
             });
             shutdown_tx.send(true).ok();
             drop(socket_task);
+            crate::cli::notify::download_failed(&opts.url, &format!("{err}"));
             return Err(anyhow::anyhow!("{err}"));
         }
     };
@@ -567,6 +697,7 @@ async fn run_download_cli(
     if !outcome.sha256.is_empty() {
         println!("sha256 {}", outcome.sha256);
     }
+    crate::cli::notify::download_finished(&outcome);
     Ok(())
 }
 
@@ -632,8 +763,91 @@ async fn redo_cli(id_or_url: &str) -> anyhow::Result<()> {
         rate_limit_bytes_per_sec: 0,
         global_limiter: (conf.download.global_rate_limit > 0)
             .then(|| RateLimiter::new(conf.download.global_rate_limit)),
+        auth: resolve_auth(None, &conf),
+        cookies: Vec::new(),
+        proxy: non_empty(&conf.download.proxy),
+        mirrors: conf.download.mirrors.clone(),
     };
     run_download_cli(opts, style, Some(row.id.clone())).await
+}
+
+fn finished_path(entry: &registry::Entry) -> PathBuf {
+    entry.final_dest.clone().unwrap_or_else(|| entry.dest.clone())
+}
+
+/// `shard open <id|url>`: hand the finished file to the desktop opener.
+fn open_cli(id_or_url: &str) -> anyhow::Result<()> {
+    let store = registry::Registry::load();
+    let entry = store
+        .by_id_or_url(id_or_url)
+        .ok_or_else(|| anyhow::anyhow!("no download matches {id_or_url:?}"))?;
+    let path = finished_path(entry);
+    if !path.exists() {
+        anyhow::bail!("download target does not exist: {}", path.display());
+    }
+    let status = std::process::Command::new("xdg-open").arg(&path).status()?;
+    if !status.success() {
+        anyhow::bail!("xdg-open exited with {status}");
+    }
+    Ok(())
+}
+
+/// `shard verify <id|url>`: re-hash the finished file and compare it against
+/// the sha256 recorded in the sidecar manifest.
+fn verify_cli(id_or_url: &str) -> anyhow::Result<()> {
+    let store = registry::Registry::load();
+    let entry = store
+        .by_id_or_url(id_or_url)
+        .ok_or_else(|| anyhow::anyhow!("no download matches {id_or_url:?}"))?;
+    let path = finished_path(entry);
+    verify_payload(&path)
+}
+
+/// Re-hash `path` and report whether it matches the manifest's recorded hash.
+fn verify_payload(path: &Path) -> anyhow::Result<()> {
+    let manifest = shard_core::engine::manifest::Manifest::load(path)?
+        .ok_or_else(|| anyhow::anyhow!("no sidecar manifest for {}", path.display()))?;
+    let stored = manifest
+        .integrity
+        .sha256
+        .ok_or_else(|| anyhow::anyhow!("the manifest records no integrity hash"))?;
+    let actual = hash_file_hex(path)?;
+    if actual == stored {
+        println!("verify ok: {} ({})", path.display(), &actual[..16]);
+        Ok(())
+    } else {
+        anyhow::bail!(
+            "verify failed: manifest has {} but the file hashes to {}",
+            &stored[..16],
+            &actual[..16]
+        )
+    }
+}
+
+fn hash_file_hex(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = shard_core::engine::verify::Sha256Hasher::new();
+    let mut buffer = vec![0u8; 256 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher.finish_hex())
+}
+
+/// `shard completions <shell>`: render a completion script to stdout.
+fn completions_cli(name: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    let shell = crate::cli::completions::Shell::parse(name)
+        .ok_or_else(|| anyhow::anyhow!("unsupported shell {name:?}; use bash, fish, zsh or powershell"))?;
+    let mut stdout = std::io::stdout().lock();
+    crate::cli::completions::generate(&mut stdout, shell)?;
+    stdout.flush()?;
+    Ok(())
 }
 
 fn clipboard_url() -> anyhow::Result<String> {
@@ -672,6 +886,36 @@ fn expand_tilde(path: &str) -> PathBuf {
     };
     let home = std::env::var_os("HOME").unwrap_or_default();
     PathBuf::from(home).join(rest.trim_start_matches(['/', '\\']))
+}
+
+fn resolve_auth(
+    flag: Option<&str>,
+    conf: &config::Config,
+) -> Option<shard_core::engine::http::BasicAuth> {
+    if let Some(value) = flag {
+        let (user, pass) = value.split_once(':').unwrap_or((value, ""));
+        return Some(shard_core::engine::http::BasicAuth {
+            username: user.to_string(),
+            password: pass.to_string(),
+        });
+    }
+    let user = &conf.download.auth_user;
+    if user.is_empty() {
+        return None;
+    }
+    Some(shard_core::engine::http::BasicAuth {
+        username: user.clone(),
+        password: conf.download.auth_password.clone(),
+    })
+}
+
+fn non_empty(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 fn resolve_style(
@@ -725,4 +969,99 @@ fn show_config() -> anyhow::Result<()> {
     println!("  resume = {}", d.resume);
     println!("use `shard config set <key> <value>` to change one setting");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{config, hash_file_hex, non_empty, resolve_auth, verify_payload};
+    use shard_core::engine::manifest::{ChunkEntry, ManifestTemplate, RemoteSnapshot};
+
+    #[test]
+    fn resolve_auth_returns_flag_value() {
+        let conf = config::Config::default();
+        let auth = resolve_auth(Some("alice:hunter2"), &conf).expect("flag provided");
+        assert_eq!(auth.username, "alice");
+        assert_eq!(auth.password, "hunter2");
+    }
+
+    #[test]
+    fn resolve_auth_falls_back_to_config() {
+        let mut conf = config::Config::default();
+        conf.download.auth_user = "bob".into();
+        conf.download.auth_password = "pass123".into();
+        let auth = resolve_auth(None, &conf).expect("config user set");
+        assert_eq!(auth.username, "bob");
+        assert_eq!(auth.password, "pass123");
+    }
+
+    #[test]
+    fn resolve_auth_returns_none_when_empty() {
+        let conf = config::Config::default();
+        assert!(resolve_auth(None, &conf).is_none());
+    }
+
+    #[test]
+    fn non_empty_normalizes_whitespace() {
+        assert_eq!(non_empty("  hello  "), Some("hello".into()));
+        assert_eq!(non_empty(""), None);
+        assert_eq!(non_empty("   "), None);
+    }
+
+    fn write_manifest(path: &std::path::Path, sha: String) {
+        let template = ManifestTemplate {
+            url: "https://example.com/v.bin".into(),
+            final_url: "https://example.com/v.bin".into(),
+            filename: "v.bin".into(),
+            remote: RemoteSnapshot {
+                size: 11,
+                etag: None,
+                last_modified: None,
+            },
+            chunk_size: 11,
+        };
+        let chunks = vec![ChunkEntry { start: 0, end: 10, downloaded: 11 }];
+        template
+            .into_manifest(chunks, Some(sha))
+            .save_atomic(path)
+            .unwrap();
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn verify_passes_when_the_file_matches_the_manifest() {
+        let dir = scratch("shard-verify-ok");
+        let file = dir.join("v.bin");
+        std::fs::write(&file, b"hello world").unwrap();
+        let sha = hash_file_hex(&file).unwrap();
+        write_manifest(&file, sha.clone());
+        verify_payload(&file).expect("matching hash verifies");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_fails_on_a_tampered_file() {
+        let dir = scratch("shard-verify-bad");
+        let file = dir.join("v.bin");
+        std::fs::write(&file, b"hello world").unwrap();
+        let sha = hash_file_hex(&file).unwrap();
+        write_manifest(&file, sha.clone());
+        std::fs::write(&file, b"hello world!").unwrap();
+        assert!(verify_payload(&file).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_reports_a_missing_manifest() {
+        let dir = scratch("shard-verify-nomanifest");
+        let file = dir.join("v.bin");
+        std::fs::write(&file, b"hello world").unwrap();
+        assert!(verify_payload(&file).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

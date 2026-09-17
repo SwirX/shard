@@ -33,6 +33,10 @@ pub enum Request {
     /// Subscribe to `ServerEvent::Snapshot` broadcasts until the connection
     /// closes.
     Watch,
+    /// Resolve a URL to its final destination without downloading.
+    Resolve {
+        url: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -55,6 +59,11 @@ pub enum Response {
     Error {
         code: String,
         message: String,
+    },
+    Resolved {
+        original: String,
+        resolved_url: String,
+        content_length: u64,
     },
 }
 

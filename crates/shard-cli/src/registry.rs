@@ -76,17 +76,24 @@ impl Registry {
         Registry { entries }
     }
 
-    pub fn add(&self, entry: &Entry) -> std::io::Result<()> {
-        Self::write_atomic(&Self::entry_path(&entry.id), entry)
+    pub fn add(&mut self, entry: &Entry) -> std::io::Result<()> {
+        Self::write_atomic(&Self::entry_path(&entry.id), entry)?;
+        if !self.entries.iter().any(|existing| existing.id == entry.id) {
+            self.entries.push(entry.clone());
+        }
+        Ok(())
     }
 
-    pub fn update(&self, id: &str, f: impl FnOnce(&mut Entry)) -> std::io::Result<()> {
-        let path = Self::entry_path(id);
-        let mut entry = serde_json::from_str::<Entry>(&std::fs::read_to_string(&path)?)
-            .map_err(std::io::Error::other)?;
-        f(&mut entry);
+    pub fn update(&mut self, id: &str, f: impl FnOnce(&mut Entry)) -> std::io::Result<()> {
+        let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("no registry entry with id {id}"),
+            ));
+        };
+        f(entry);
         entry.updated_at = iso_now();
-        Self::write_atomic(&path, &entry)
+        Self::write_atomic(&Self::entry_path(id), entry)
     }
 
     pub fn by_id_or_url(&self, needle: &str) -> Option<&Entry> {
@@ -204,7 +211,7 @@ mod tests {
         // unsafety: single-threaded test; mutating XDG_DATA_HOME is process-local
         unsafe { std::env::set_var("XDG_DATA_HOME", "/tmp/opencode/shard-registry-test") };
         let _ = std::fs::remove_dir_all(Registry::entries_dir());
-        let registry = Registry::default();
+        let mut registry = Registry::default();
         let entry = Entry {
             id: "1a2b3c".into(),
             url: "https://example.com/h.bin".into(),
@@ -222,5 +229,33 @@ mod tests {
         let reloaded = Registry::load();
         let found = reloaded.by_id_or_url(&entry.id).unwrap();
         assert_eq!(found.status, EntryStatus::Completed);
+    }
+
+    #[test]
+    fn add_and_update_touch_the_in_memory_entries() {
+        // A daemon loads the registry once and then serves snapshots straight
+        // from `entries`, so writes must land in memory, not only on disk.
+        unsafe { std::env::set_var("XDG_DATA_HOME", "/tmp/opencode/shard-registry-mem-test") };
+        let _ = std::fs::remove_dir_all(Registry::entries_dir());
+        let mut registry = Registry::default();
+        let entry = Entry {
+            id: "9f9f9f".into(),
+            url: "https://example.com/mem.bin".into(),
+            dest: PathBuf::from("/tmp/mem.bin"),
+            final_dest: None,
+            status: EntryStatus::Downloading,
+            pid: 7,
+            started_at: iso_now(),
+            updated_at: iso_now(),
+        };
+        registry.add(&entry).expect("add succeeds");
+        assert_eq!(registry.entries.len(), 1);
+        assert_eq!(registry.active().count(), 1);
+        registry
+            .update("9f9f9f", |e| e.status = EntryStatus::Completed)
+            .expect("update succeeds");
+        assert_eq!(registry.entries.len(), 1);
+        assert_eq!(registry.entries[0].status, EntryStatus::Completed);
+        assert_eq!(registry.active().count(), 0);
     }
 }
