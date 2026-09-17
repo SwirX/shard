@@ -1372,4 +1372,47 @@ mod tests {
         let _ = std::fs::remove_file(&renamed);
         let _ = std::fs::remove_file(sidecar_path(&renamed));
     }
+
+    #[tokio::test]
+    async fn chunked_download_also_steps_aside_on_a_collision() {
+        let body = deterministic_body(2 * 1024 * 1024, 9939);
+        let server = TestServer::spawn_with(
+            body.clone(),
+            handler::ServerFeatures {
+                ranges: handler::RangesMode::Full,
+                ..Default::default()
+            },
+        )
+        .await;
+        let dest = std::env::temp_dir().join("shard-chunked-collision.bin");
+        let renamed = std::env::temp_dir().join("shard-chunked-collision (2).bin");
+        let _ = std::fs::remove_file(&dest);
+        let _ = std::fs::remove_file(&renamed);
+        std::fs::write(&dest, b"pre-existing payload").unwrap();
+
+        let manager = DownloadManager::new().unwrap();
+        let outcome = manager
+            .download(
+                &DownloadOptions {
+                    url: server.url(),
+                    dest_path: dest.clone(),
+                    chunk_size: 256 * 1024,
+                    connections: 4,
+                    max_attempts: 3,
+                    resume: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read(&dest).unwrap(), b"pre-existing payload");
+        assert_eq!(outcome.dest_path, renamed);
+        assert_eq!(std::fs::read(&renamed).unwrap(), body);
+        assert_eq!(outcome.sha256, expected_sha256(&body));
+        let _ = std::fs::remove_file(&dest);
+        let _ = std::fs::remove_file(&renamed);
+        let _ = std::fs::remove_file(sidecar_path(&renamed));
+    }
 }

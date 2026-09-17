@@ -38,12 +38,24 @@ pub fn has_headroom(path: &Path) -> bool {
 /// Convert a free-byte count into a `DownloadError::InsufficientDiskSpace`
 /// or `None` when the preflight passed.
 pub fn check_headroom(path: &Path) -> DownloadResult<()> {
-    if has_headroom(path) {
-        return Ok(());
+    match free_bytes(path) {
+        Ok(free) => grade_headroom(free),
+        Err(err) => Err(DownloadError::InsufficientDiskSpace {
+            reason: format!("the target filesystem is unavailable: {err}"),
+        }),
     }
-    Err(DownloadError::InsufficientDiskSpace {
-        reason: "the target filesystem reports less than the minimum headroom".to_string(),
-    })
+}
+
+/// Preflight decision for a free-byte reading. Split out so the insufficient
+/// branch is unit-testable without filling a real filesystem.
+fn grade_headroom(free: u64) -> DownloadResult<()> {
+    if free >= MIN_HEADROOM_BYTES {
+        Ok(())
+    } else {
+        Err(DownloadError::InsufficientDiskSpace {
+            reason: "the target filesystem reports less than the minimum headroom".to_string(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -69,5 +81,16 @@ mod tests {
         let dir = std::env::temp_dir();
         let before = free_bytes(&dir).unwrap();
         assert!(before >= MIN_HEADROOM_BYTES);
+    }
+
+    #[test]
+    fn grade_accepts_at_least_min_headroom() {
+        assert!(grade_headroom(MIN_HEADROOM_BYTES).is_ok());
+    }
+
+    #[test]
+    fn grade_refuses_a_critically_low_filesystem() {
+        let err = grade_headroom(MIN_HEADROOM_BYTES - 1).unwrap_err();
+        matches!(err, DownloadError::InsufficientDiskSpace { .. });
     }
 }
