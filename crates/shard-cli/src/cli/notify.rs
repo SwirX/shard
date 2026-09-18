@@ -19,7 +19,11 @@ pub fn download_finished(outcome: &DownloadOutcome) {
                 } else {
                     format!(" (sha256 {})", short_hash(&outcome.sha256))
                 };
-                format!("{} downloaded ({} bytes{hash}).", outcome.dest_path.display(), outcome.size)
+                format!(
+                    "{} downloaded ({} bytes{hash}).",
+                    outcome.dest_path.display(),
+                    outcome.size
+                )
             } else {
                 format!("{} downloaded.", outcome.dest_path.display())
             },
@@ -47,26 +51,11 @@ fn send(summary: &str, body: &str, urgency: &str) {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
-
-    fn outcome(size: u64, hash: &str, status: OutcomeStatus) -> DownloadOutcome {
-        DownloadOutcome {
-            final_url: "https://example.com/file.bin".to_string(),
-            size,
-            sha256: hash.to_string(),
-            dest_path: PathBuf::from("/tmp/file.bin"),
-            status,
-        }
-    }
 
     #[test]
     fn hash_is_shortened_to_twelve_chars() {
-        assert_eq!(
-            short_hash("abcdef0123456789"),
-            "abcdef012345"
-        );
+        assert_eq!(short_hash("abcdef0123456789"), "abcdef012345");
     }
 
     #[test]
