@@ -509,7 +509,7 @@ mod tests {
         let cipher = aes::Aes128::new_from_slice(key).unwrap();
         let mut out = Vec::with_capacity(padded.len());
         let mut previous = iv;
-        for chunk in padded.chunks_exact(16) {
+        for chunk in padded.as_chunks::<16>().0 {
             let mut block = [0u8; 16];
             for (dest, (byte, prev)) in block.iter_mut().zip(chunk.iter().zip(previous.iter())) {
                 *dest = byte ^ prev;
