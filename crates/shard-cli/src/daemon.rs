@@ -1,13 +1,13 @@
 use crate::config::Config;
 use crate::history::{History, HistoryEntry};
 use crate::registry::{Entry, EntryStatus, Registry, data_dir, iso_now, new_id};
+use shard_core::engine::http::BasicAuth;
+use shard_core::engine::metadata::RemoteResolver;
+use shard_core::engine::resolution::{ResolvedUrl, UrlCache};
 use shard_core::engine::{
     Controller, DownloadManager, DownloadOptions, FiletypeRouting, OutcomeStatus, ProgressEvent,
     RateLimiter,
 };
-use shard_core::engine::http::BasicAuth;
-use shard_core::engine::metadata::RemoteResolver;
-use shard_core::engine::resolution::{ResolvedUrl, UrlCache};
 use shard_daemon::{Backend, Daemon};
 use shard_rpc::{DownloadInfo, DownloadStatus, Request, Response};
 use std::collections::HashMap;
@@ -440,10 +440,12 @@ async fn complete_download(
             }
             OutcomeStatus::Cancelled => {
                 crate::cli::notify::download_finished(&outcome);
-                (EntryStatus::Cancelled,
-                Some(outcome.final_url),
-                Some(0),
-                Some(String::new()))
+                (
+                    EntryStatus::Cancelled,
+                    Some(outcome.final_url),
+                    Some(0),
+                    Some(String::new()),
+                )
             }
         },
         Err(err) => {

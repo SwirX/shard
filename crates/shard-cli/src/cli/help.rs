@@ -21,7 +21,11 @@ pub fn examples_block(style: &Style) -> String {
 /// Full top-level help honoring an explicit clap color choice. `StyledStr`'s
 /// `Display` strips styling, so the colored form is taken through `ansi()`.
 pub fn render_help(color_on: bool) -> String {
-    let color_choice = if color_on { ColorChoice::Always } else { ColorChoice::Never };
+    let color_choice = if color_on {
+        ColorChoice::Always
+    } else {
+        ColorChoice::Never
+    };
     let command = crate::Cli::command();
     let styled = command.clone().color(color_choice).render_long_help();
     match color_on {
@@ -32,7 +36,11 @@ pub fn render_help(color_on: bool) -> String {
 
 /// Long help of one subcommand honoring an explicit clap color choice.
 pub fn render_subcommand_help(command: &str, color_on: bool) -> Option<String> {
-    let color_choice = if color_on { ColorChoice::Always } else { ColorChoice::Never };
+    let color_choice = if color_on {
+        ColorChoice::Always
+    } else {
+        ColorChoice::Never
+    };
     let mut full = crate::Cli::command();
     let sub = full.find_subcommand_mut(command)?;
     let styled = sub.clone().color(color_choice).render_long_help();

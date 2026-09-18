@@ -5,8 +5,8 @@
 //! the fields the downloader needs, tolerate unknown elements and attributes,
 //! and reject documents that are not an MPD at all.
 
-use quick_xml::events::Event;
 use quick_xml::Reader;
+use quick_xml::events::Event;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -166,9 +166,7 @@ pub fn parse(input: &str) -> Result<DashManifest, ParseError> {
                 }
                 b"Initialization" => {
                     let attrs = attr_map(&e);
-                    if in_segment_list
-                        && let Some(list) = current_segment_list.as_mut()
-                    {
+                    if in_segment_list && let Some(list) = current_segment_list.as_mut() {
                         list.initialization = attrs
                             .get("sourceURL")
                             .or_else(|| attrs.get("media"))
@@ -339,7 +337,9 @@ impl DashManifest {
             .ok_or_else(|| ParseError("manifest declares no base URL".to_string()))?;
         if let Some(list) = representation.segment_list.as_ref() {
             if list.segment_urls.is_empty() {
-                return Err(ParseError("segment list declares no segment urls".to_string()));
+                return Err(ParseError(
+                    "segment list declares no segment urls".to_string(),
+                ));
             }
             return Ok(list
                 .segment_urls
@@ -404,16 +404,19 @@ fn render_segment_url(
         let template = representation.segment_template.as_ref();
         let start_number = template.map_or(1, |t| t.start_number);
         // $Time$ is the segment start expressed in timescale units.
-        let time = number
-            .saturating_sub(start_number)
-            .saturating_mul(template.and_then(|t| t.duration).unwrap_or(template.map_or(1, |t| t.timescale)));
+        let time = number.saturating_sub(start_number).saturating_mul(
+            template
+                .and_then(|t| t.duration)
+                .unwrap_or(template.map_or(1, |t| t.timescale)),
+        );
         return join_segment_url(base, &media.replace("$Time$", &time.to_string()));
     }
     join_segment_url(base, media)
 }
 
 fn join_segment_url(base: &str, segment: &str) -> String {
-    if segment.starts_with("http://") || segment.starts_with("https://") || segment.starts_with('/') {
+    if segment.starts_with("http://") || segment.starts_with("https://") || segment.starts_with('/')
+    {
         return segment.to_string();
     }
     format!("{}/{}", base.trim_end_matches('/'), segment)
@@ -489,7 +492,10 @@ fn parse_segment_template_attrs(e: &quick_xml::events::BytesStart) -> SegmentTem
     let attrs = attr_map(e);
     SegmentTemplate {
         media: attrs.get("media").cloned(),
-        timescale: attrs.get("timescale").and_then(|v| v.parse().ok()).unwrap_or(1),
+        timescale: attrs
+            .get("timescale")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1),
         duration: attrs.get("duration").and_then(|v| v.parse().ok()),
         start_number: attrs
             .get("startNumber")
@@ -521,7 +527,10 @@ mod tests {
           </Period>
         </MPD>"#;
         let manifest = parse(mpd).expect("valid mpd");
-        assert_eq!(manifest.base_url.as_deref(), Some("http://cdn.example.com/vod/"));
+        assert_eq!(
+            manifest.base_url.as_deref(),
+            Some("http://cdn.example.com/vod/")
+        );
         assert_eq!(manifest.periods.len(), 1);
         assert_eq!(manifest.periods[0].duration_seconds, Some(60.0));
         assert!(manifest.periods[0].adaptation_sets.is_empty());
@@ -720,8 +729,7 @@ mod tests {
           </Period>
         </MPD>"#;
         // Explicit preference: should land on the 720 representation.
-        let (rep, urls) =
-            super::resolve_segments(mpd, Some(720)).expect("one-call resolve");
+        let (rep, urls) = super::resolve_segments(mpd, Some(720)).expect("one-call resolve");
         assert_eq!(rep.id.as_deref(), Some("v1"));
         assert!(!urls.is_empty());
         assert!(urls[0].contains("s-1.m4s"));
@@ -750,7 +758,10 @@ mod tests {
         </MPD>"#;
         let manifest = parse(mpd).expect("valid mpd");
         let representation = &manifest.periods[0].adaptation_sets[0].representations[0];
-        let list = representation.segment_list.as_ref().expect("has segment list");
+        let list = representation
+            .segment_list
+            .as_ref()
+            .expect("has segment list");
         assert_eq!(list.initialization.as_deref(), Some("init.mp4"));
         assert_eq!(list.segment_urls.len(), 3);
         let urls = manifest

@@ -84,7 +84,7 @@ impl Default for DownloadOptions {
             routing: None,
             rate_limit_bytes_per_sec: 0,
             global_limiter: None,
-auth: None,
+            auth: None,
             cookies: Vec::new(),
             proxy: None,
             mirrors: Vec::new(),
@@ -207,10 +207,12 @@ async fn run_download(
             Err(err) => last_err = Some(err),
         }
     }
-    Err(last_err.unwrap_or_else(|| DownloadError::InvalidArgument(format!(
-        "no mirror produced a usable source for {}",
-        options.url
-    ))))
+    Err(last_err.unwrap_or_else(|| {
+        DownloadError::InvalidArgument(format!(
+            "no mirror produced a usable source for {}",
+            options.url
+        ))
+    }))
 }
 
 async fn run_download_one(
@@ -428,7 +430,8 @@ async fn run_single_stream(
     match download_single_stream(client, writer, controller, &spec, progress_tx).await {
         Ok(actual_size) => {
             let sha256 = hash_file(dest).await?;
-            let template = manifest_template(options, remote, dest, actual_size.max(1), actual_size);
+            let template =
+                manifest_template(options, remote, dest, actual_size.max(1), actual_size);
             let manifest = template.into_manifest(
                 vec![ChunkEntry {
                     start: 0,
@@ -541,9 +544,7 @@ pub fn auto_rename_if_present(dest: &Path, resuming: bool) -> PathBuf {
         return dest.to_path_buf();
     }
     let stem = dest.file_stem().map(|s| s.to_string_lossy().into_owned());
-    let extension = dest
-        .extension()
-        .map(|s| s.to_string_lossy().into_owned());
+    let extension = dest.extension().map(|s| s.to_string_lossy().into_owned());
     for counter in 2u32.. {
         let renamed = match (&stem, &extension) {
             (Some(name), Some(ext)) => dest.with_file_name(format!("{name} ({counter}).{ext}")),
