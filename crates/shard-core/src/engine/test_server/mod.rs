@@ -51,11 +51,7 @@ impl TestServer {
     /// Headers of the most recent request, lowercased names; `None` when the
     /// server has served no request yet.
     pub fn last_request_header(&self, name: &str) -> Option<String> {
-        self.last_request_headers
-            .lock()
-            .unwrap()
-            .get(name)
-            .cloned()
+        self.last_request_headers.lock().unwrap().get(name).cloned()
     }
 }
 

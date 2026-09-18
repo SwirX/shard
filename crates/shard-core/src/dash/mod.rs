@@ -3,6 +3,6 @@
 pub mod parser;
 
 pub use parser::{
-    AdaptationSet, DashManifest, ParseError, Period, Representation, SegmentList, parse,
-    resolve_segments, DEFAULT_TARGET_HEIGHT,
+    AdaptationSet, DEFAULT_TARGET_HEIGHT, DashManifest, ParseError, Period, Representation,
+    SegmentList, parse, resolve_segments,
 };

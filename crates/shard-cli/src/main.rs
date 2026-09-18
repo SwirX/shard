@@ -115,7 +115,10 @@ enum Command {
     },
     History,
     Open {
-        #[arg(value_name = "ID|URL", help = "open a finished download with the desktop opener")]
+        #[arg(
+            value_name = "ID|URL",
+            help = "open a finished download with the desktop opener"
+        )]
         id_or_url: String,
     },
     Verify {
@@ -140,12 +143,15 @@ enum Command {
         )]
         file: PathBuf,
     },
-Help {
+    Help {
         /// Show help for a specific subcommand.
         command: Option<String>,
     },
     Resolve {
-        #[arg(value_name = "URL", help = "show where a URL actually points after redirects")]
+        #[arg(
+            value_name = "URL",
+            help = "show where a URL actually points after redirects"
+        )]
         url: String,
     },
     Completions {
@@ -292,11 +298,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 rate_limit_bytes_per_sec: limit.unwrap_or(conf.download.rate_limit),
                 global_limiter: (conf.download.global_rate_limit > 0)
                     .then(|| RateLimiter::new(conf.download.global_rate_limit)),
-auth: resolve_auth(auth.as_deref(), &conf),
+                auth: resolve_auth(auth.as_deref(), &conf),
                 cookies: Vec::new(),
-                proxy: proxy
-                    .clone()
-                    .or_else(|| non_empty(&conf.download.proxy)),
+                proxy: proxy.clone().or_else(|| non_empty(&conf.download.proxy)),
                 mirrors,
             };
             run_download_cli(opts, style, None).await?;
@@ -324,7 +328,10 @@ auth: resolve_auth(auth.as_deref(), &conf),
         Command::Batch { file } => batch_cli(&file).await?,
         Command::Help { command } => {
             let conf = config::Config::load()?;
-            let color_on = conf.style.color.resolves_to(std::io::stdout().is_terminal());
+            let color_on = conf
+                .style
+                .color
+                .resolves_to(std::io::stdout().is_terminal());
             match command {
                 Some(name) => match crate::cli::help::render_subcommand_help(&name, color_on) {
                     Some(text) => print!("{text}"),
@@ -413,11 +420,26 @@ async fn batch_cli(file: &std::path::Path) -> anyhow::Result<()> {
 
 async fn resolve_cli(url: &str) -> anyhow::Result<()> {
     let socket = daemon::control_socket_path();
-    let mut client = shard_socket::Client::connect(&socket).await.map_err(|err| {
-        anyhow::anyhow!("no daemon on {} ({}); start `shard daemon` first", socket.display(), err)
-    })?;
-    match client.request(&shard_rpc::Request::Resolve { url: url.to_string() }).await? {
-        shard_rpc::Response::Resolved { original, resolved_url, content_length } => {
+    let mut client = shard_socket::Client::connect(&socket)
+        .await
+        .map_err(|err| {
+            anyhow::anyhow!(
+                "no daemon on {} ({}); start `shard daemon` first",
+                socket.display(),
+                err
+            )
+        })?;
+    match client
+        .request(&shard_rpc::Request::Resolve {
+            url: url.to_string(),
+        })
+        .await?
+    {
+        shard_rpc::Response::Resolved {
+            original,
+            resolved_url,
+            content_length,
+        } => {
             println!("{original}");
             println!("  -> {resolved_url} ({content_length} bytes)");
             Ok(())
@@ -466,7 +488,7 @@ async fn resume_cli(id: &str) -> anyhow::Result<()> {
         rate_limit_bytes_per_sec: 0,
         global_limiter: (conf.download.global_rate_limit > 0)
             .then(|| RateLimiter::new(conf.download.global_rate_limit)),
-auth: resolve_auth(None, &conf),
+        auth: resolve_auth(None, &conf),
         cookies: Vec::new(),
         proxy: non_empty(&conf.download.proxy),
         mirrors: conf.download.mirrors.clone(),
@@ -506,7 +528,10 @@ fn list_cli(json_output: bool) -> anyhow::Result<()> {
     }
     println!("{:<22} {:<11} {:<7} DEST", "ID", "STATUS", "LIVE");
     for row in rows {
-        println!("{:<22} {:<11} {:<7} {}", row.id, row.status, row.live, row.dest);
+        println!(
+            "{:<22} {:<11} {:<7} {}",
+            row.id, row.status, row.live, row.dest
+        );
     }
     Ok(())
 }
@@ -772,7 +797,10 @@ async fn redo_cli(id_or_url: &str) -> anyhow::Result<()> {
 }
 
 fn finished_path(entry: &registry::Entry) -> PathBuf {
-    entry.final_dest.clone().unwrap_or_else(|| entry.dest.clone())
+    entry
+        .final_dest
+        .clone()
+        .unwrap_or_else(|| entry.dest.clone())
 }
 
 /// `shard open <id|url>`: hand the finished file to the desktop opener.
@@ -842,8 +870,9 @@ fn hash_file_hex(path: &Path) -> std::io::Result<String> {
 /// `shard completions <shell>`: render a completion script to stdout.
 fn completions_cli(name: &str) -> anyhow::Result<()> {
     use std::io::Write;
-    let shell = crate::cli::completions::Shell::parse(name)
-        .ok_or_else(|| anyhow::anyhow!("unsupported shell {name:?}; use bash, fish, zsh or powershell"))?;
+    let shell = crate::cli::completions::Shell::parse(name).ok_or_else(|| {
+        anyhow::anyhow!("unsupported shell {name:?}; use bash, fish, zsh or powershell")
+    })?;
     let mut stdout = std::io::stdout().lock();
     crate::cli::completions::generate(&mut stdout, shell)?;
     stdout.flush()?;
@@ -1019,7 +1048,11 @@ mod tests {
             },
             chunk_size: 11,
         };
-        let chunks = vec![ChunkEntry { start: 0, end: 10, downloaded: 11 }];
+        let chunks = vec![ChunkEntry {
+            start: 0,
+            end: 10,
+            downloaded: 11,
+        }];
         template
             .into_manifest(chunks, Some(sha))
             .save_atomic(path)

@@ -65,8 +65,7 @@ fn basic_auth_header(username: &str, password: &str) -> HeaderValue {
 /// Base64 encoder for the basic auth scheme (no external dependency needed for
 /// a format this small).
 fn base64_encode(input: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0] as u32;
@@ -184,7 +183,7 @@ mod tests {
         assert!(client.get("http://example.invalid").build().is_ok());
     }
 
-        #[tokio::test]
+    #[tokio::test]
     async fn client_with_proxy_routes_through_the_proxy() {
         use crate::engine::test_server::TestServer;
 
@@ -208,10 +207,7 @@ mod tests {
     /// server, returning the response body. Only exercises the non-CONNECT path
     /// that reqwest uses for plain HTTP. Returns its address and a counter that
     /// increments for every forwarded request.
-    async fn spawn_mock_proxy() -> (
-        std::net::SocketAddr,
-        Arc<std::sync::atomic::AtomicUsize>,
-    ) {
+    async fn spawn_mock_proxy() -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -231,10 +227,10 @@ mod tests {
                     if line.is_empty() {
                         break;
                     }
-                    if line.starts_with("GET ") || line.starts_with("CONNECT ") {
-                        if let Some(path) = line.split_whitespace().nth(1) {
-                            target_url = Some(path.to_string());
-                        }
+                    if (line.starts_with("GET ") || line.starts_with("CONNECT "))
+                        && let Some(path) = line.split_whitespace().nth(1)
+                    {
+                        target_url = Some(path.to_string());
                     }
                 }
                 let Some(url) = target_url else {
@@ -251,14 +247,14 @@ mod tests {
                         let header = format!("Content-Length: {}\r\n\r\n", body.len());
                         let _ = writer
                             .write_all(
-                                [status_line.as_bytes(), header.as_bytes(), &body].concat().as_ref(),
+                                [status_line.as_bytes(), header.as_bytes(), &body]
+                                    .concat()
+                                    .as_ref(),
                             )
                             .await;
                     }
                     Err(_) => {
-                        let _ = writer
-                            .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
-                            .await;
+                        let _ = writer.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
                     }
                 }
             }
