@@ -58,7 +58,7 @@ pub struct DownloadSection {
     #[serde(default = "default_global_rate_limit")]
     pub global_rate_limit: u64,
     #[serde(default = "default_download_dir")]
-pub download_dir: String,
+    pub download_dir: String,
     #[serde(default)]
     pub proxy: String,
     #[serde(default)]
@@ -282,7 +282,7 @@ impl Config {
         Ok(())
     }
 
-pub fn keys() -> [&'static str; 22] {
+    pub fn keys() -> [&'static str; 22] {
         [
             "color",
             "prefer-eyecandy",
@@ -343,9 +343,7 @@ fn parse_set_value<'a>(
         "color" | "prefer-eyecandy" => (Section::Style, key),
         "connections" | "chunk_size" | "max_attempts" | "retry_base_ms" | "retry_max_ms"
         | "checkpoint_ms" | "resume" | "rate_limit" | "global_rate_limit" | "download_dir"
-| "proxy" | "auth_user" | "auth_password" | "mirrors" => {
-            (Section::Download, key)
-        }
+        | "proxy" | "auth_user" | "auth_password" | "mirrors" => (Section::Download, key),
         "filetype.video" | "filetype.image" | "filetype.audio" | "filetype.archive"
         | "filetype.document" | "filetype.other" => (
             Section::Filetype,
