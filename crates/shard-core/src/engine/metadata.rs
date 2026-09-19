@@ -68,6 +68,11 @@ impl RemoteResolver {
 
     async fn probe_size(&self, url: &str) -> DownloadResult<Option<u64>> {
         let response = self.client.head(url).send().await?;
+        // A server that rejects HEAD (405/501) still answers with an error
+        // page that carries a Content-Length; only trust a successful reply.
+        if !response.status().is_success() {
+            return Ok(None);
+        }
         let length = response
             .headers()
             .get(http::header::CONTENT_LENGTH)
@@ -132,4 +137,48 @@ fn header_string(
         .get(name)
         .and_then(|value| value.to_str().ok())
         .map(|value| value.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A server that rejects HEAD (like many real ones) with an error page
+    /// carrying its own Content-Length, and serves GET without range support.
+    async fn spawn_head_rejecting_server() -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let read = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..read]).to_string();
+                    let response = if request.starts_with("HEAD") {
+                        "HTTP/1.1 501 Not Implemented\r\nContent-Type: text/html\r\nContent-Length: 482\r\nConnection: close\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2048\r\nConnection: close\r\n\r\n"
+                    };
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn head_error_page_length_is_not_taken_as_the_size() {
+        let addr = spawn_head_rejecting_server().await;
+        let resolver = RemoteResolver::new().unwrap();
+        let metadata = resolver
+            .resolve(&format!("http://{addr}/file.bin"))
+            .await
+            .unwrap();
+        assert_ne!(
+            metadata.size,
+            Some(482),
+            "the error page length must never become the download size"
+        );
+    }
 }
