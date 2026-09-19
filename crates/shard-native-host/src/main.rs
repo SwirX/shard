@@ -33,11 +33,23 @@ enum Command {
 /// Relay requests between the browser's native-messaging pipe and the daemon,
 /// or act on the `install` subcommand when given.
 fn main() -> io::Result<()> {
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(strip_caller_origin(std::env::args_os().collect()));
     if let Some(Command::Install { extension, browser }) = cli.command {
         return install(&extension, browser);
     }
     run_bridge()
+}
+
+/// Chromium launches a native-messaging host with the caller origin as its
+/// first argument (`chrome-extension://<id>/`); Firefox passes other things.
+/// Drop a URL-shaped first argument so clap only sees our own flags.
+fn strip_caller_origin(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    if let Some(first) = args.get(1)
+        && first.to_string_lossy().contains("://")
+    {
+        args.remove(1);
+    }
+    args
 }
 
 fn install(extensions: &[String], browser: Option<Browser>) -> io::Result<()> {
@@ -68,11 +80,25 @@ fn run_bridge() -> io::Result<()> {
     let mut stdin = io::stdin().lock();
 
     let (frames_tx, frames_rx) = mpsc::channel::<Vec<u8>>();
+    let stdin_closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer_stdin_closed = stdin_closed.clone();
     let writer = std::thread::spawn(move || -> io::Result<()> {
+        use std::sync::atomic::Ordering;
+        use std::sync::mpsc::RecvTimeoutError;
+        use std::time::Duration;
+
         let stdout = io::stdout();
         let mut out = stdout.lock();
-        while let Ok(frame) = frames_rx.recv() {
-            write_frame(&mut out, &frame)?;
+        loop {
+            match frames_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(frame) => write_frame(&mut out, &frame)?,
+                Err(RecvTimeoutError::Timeout) => {
+                    if writer_stdin_closed.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
         }
         Ok(())
     });
@@ -88,11 +114,24 @@ fn run_bridge() -> io::Result<()> {
             continue;
         };
         if request == Request::Watch {
-            relay_watch(&runtime, &frames_tx)?;
+            // The watch stream runs until the daemon closes the socket, so it
+            // must not block the stdin loop: requests sent after `watch`
+            // (start, pause, cancel, ...) still need to be relayed.
+            let frames_tx = frames_tx.clone();
+            std::thread::spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                let _ = relay_watch(&runtime, &frames_tx);
+            });
         } else {
             relay_request(&runtime, &request, &frames_tx)?;
         }
     }
+    stdin_closed.store(true, std::sync::atomic::Ordering::Relaxed);
     drop(frames_tx);
     match writer.join() {
         Ok(result) => result?,
@@ -161,4 +200,43 @@ fn relay_watch(
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn args(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn drops_the_chromium_caller_origin() {
+        assert_eq!(
+            strip_caller_origin(args(&["shard-native-host", "chrome-extension://abc/"])),
+            args(&["shard-native-host"])
+        );
+    }
+
+    #[test]
+    fn keeps_the_install_subcommand() {
+        assert_eq!(
+            strip_caller_origin(args(&[
+                "shard-native-host",
+                "install",
+                "--browser",
+                "chromium"
+            ])),
+            args(&["shard-native-host", "install", "--browser", "chromium"])
+        );
+    }
+
+    #[test]
+    fn keeps_flags_in_first_position() {
+        assert_eq!(
+            strip_caller_origin(args(&["shard-native-host", "--version"])),
+            args(&["shard-native-host", "--version"])
+        );
+    }
 }
