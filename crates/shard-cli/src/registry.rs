@@ -108,6 +108,20 @@ impl Registry {
             .iter()
             .filter(|entry| entry.status == EntryStatus::Downloading)
     }
+
+    /// A fresh daemon owns no controllers, so anything still marked as
+    /// downloading was orphaned by a previous process and can never finish.
+    pub fn reconcile_orphans(&mut self) {
+        let orphaned: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.status == EntryStatus::Downloading)
+            .map(|entry| entry.id.clone())
+            .collect();
+        for id in orphaned {
+            let _ = self.update(&id, |entry| entry.status = EntryStatus::Failed);
+        }
+    }
 }
 
 pub fn data_dir() -> PathBuf {
