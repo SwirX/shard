@@ -312,17 +312,25 @@ impl DaemonBackend {
     }
 
     async fn control(&self, id: &str, action: impl Fn(&Controller)) -> Response {
-        let controllers = self.state.controllers.lock().await;
-        match controllers.get(id) {
-            Some(controller) => {
-                action(controller);
-                Response::Ack { id: id.to_string() }
+        let response = {
+            let controllers = self.state.controllers.lock().await;
+            match controllers.get(id) {
+                Some(controller) => {
+                    action(controller);
+                    Response::Ack { id: id.to_string() }
+                }
+                None => Response::Error {
+                    code: "not_running".into(),
+                    message: format!("download {id} is not running in this daemon"),
+                },
             }
-            None => Response::Error {
-                code: "not_running".into(),
-                message: format!("download {id} is not running in this daemon"),
-            },
+        };
+        // Pausing or resuming changes the visible status without producing
+        // progress events, so push a snapshot or watchers never see it.
+        if matches!(response, Response::Ack { .. }) {
+            broadcast_snapshot(&self.state).await;
         }
+        response
     }
 
     async fn current_snapshot(&self) -> Vec<DownloadInfo> {
@@ -412,14 +420,22 @@ fn snapshot_info(
 async fn emit_snapshot(state: &DaemonState, id: &str, total: u64, done: u64, finished: bool) {
     let controllers = state.controllers.lock().await;
     let mut live = state.live_bytes.lock().await;
-    if finished {
-        live.remove(id);
-    } else {
+    if !finished {
         live.insert(id.to_string(), (total, done));
     }
     let registry = state.registry.lock().await;
     let snapshot = snapshot_info(&registry.entries, &controllers, &live);
     let _ = state.bus.send(snapshot);
+}
+
+/// Push the current view to every watcher without touching live progress.
+async fn broadcast_snapshot(state: &DaemonState) {
+    let controllers = state.controllers.lock().await;
+    let live = state.live_bytes.lock().await;
+    let registry = state.registry.lock().await;
+    let _ = state
+        .bus
+        .send(snapshot_info(&registry.entries, &controllers, &live));
 }
 
 async fn complete_download(
