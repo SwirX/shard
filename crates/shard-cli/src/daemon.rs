@@ -126,11 +126,13 @@ impl DaemonBackend {
         let (bus, _) = broadcast::channel(128);
         let global_limit = (conf.download.global_rate_limit > 0)
             .then(|| RateLimiter::new(conf.download.global_rate_limit));
+        let mut registry = Registry::load();
+        registry.reconcile_orphans();
         Ok(Self {
             manager,
             conf,
             state: DaemonState {
-                registry: Arc::new(Mutex::new(Registry::load())),
+                registry: Arc::new(Mutex::new(registry)),
                 history: Arc::new(Mutex::new(history)),
                 controllers: Arc::new(Mutex::new(HashMap::new())),
                 live_bytes: Arc::new(Mutex::new(HashMap::new())),
