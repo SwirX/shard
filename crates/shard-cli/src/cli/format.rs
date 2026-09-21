@@ -69,6 +69,62 @@ pub fn status_view(entry: &Entry) -> StatusView<'_> {
     }
 }
 
+/// One row built from the daemon's live snapshot instead of the registry.
+#[derive(Debug, Serialize)]
+pub struct LiveRow {
+    pub id: String,
+    pub status: String,
+    pub live: String,
+    pub dest: String,
+}
+
+/// Build a row for a live daemon download: the status is authoritative and
+/// the live column carries progress plus transfer rate.
+pub fn live_row(info: &shard_rpc::DownloadInfo) -> LiveRow {
+    let percent = (info.size > 0).then(|| {
+        format!(
+            "{:.0}%",
+            info.done_bytes.min(info.size) as f64 / info.size as f64 * 100.0
+        )
+    });
+    let live = match info.status {
+        shard_rpc::DownloadStatus::Downloading => match (percent, info.speed) {
+            (Some(percent), speed) if speed > 0 => format!("{percent} {}/s", human_bytes(speed)),
+            (Some(percent), _) => percent,
+            (None, _) => "…".to_string(),
+        },
+        shard_rpc::DownloadStatus::Paused => "paused".to_string(),
+        shard_rpc::DownloadStatus::Completed => "done".to_string(),
+        _ => "-".to_string(),
+    };
+    LiveRow {
+        id: info.id.clone(),
+        status: format!("{:?}", info.status).to_lowercase(),
+        live,
+        dest: if info.dest.is_empty() {
+            info.url.clone()
+        } else {
+            info.dest.clone()
+        },
+    }
+}
+
+/// Compact binary byte count used by the live column.
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
 /// Print a serializable value as pretty json on stdout.
 pub fn print_json(row: &impl Serialize) -> anyhow::Result<()> {
     println!("{}", serde_json::to_string_pretty(row)?);
@@ -108,6 +164,33 @@ mod tests {
         assert_eq!(view.pid, 42);
         assert_eq!(view.url, "http://example.invalid/file.bin");
         assert_eq!(view.row.status, "completed");
+    }
+
+    #[test]
+    fn live_row_reports_daemon_status_and_progress() {
+        let mut info = shard_rpc::DownloadInfo {
+            id: "abc".into(),
+            url: "http://example.invalid/file.bin".into(),
+            dest: "/tmp/out.bin".into(),
+            status: shard_rpc::DownloadStatus::Downloading,
+            size: 1000,
+            done_bytes: 250,
+            sha256: String::new(),
+            error: None,
+            filename: "file.bin".into(),
+            path: String::new(),
+            mime: None,
+            speed: 2048,
+            eta: Some(1),
+        };
+        let row = live_row(&info);
+        assert_eq!(row.status, "downloading");
+        assert_eq!(row.live, "25% 2.0 KiB/s");
+
+        info.status = shard_rpc::DownloadStatus::Paused;
+        let paused = live_row(&info);
+        assert_eq!(paused.status, "paused");
+        assert_eq!(paused.live, "paused");
     }
 
     #[test]
