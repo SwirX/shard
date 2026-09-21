@@ -37,6 +37,17 @@ impl Daemon {
         backend: Arc<B>,
         mut shutdown: watch::Receiver<bool>,
     ) -> std::io::Result<()> {
+        // One daemon per run dir: a second process must leave the live socket
+        // alone instead of unlinking and rebinding it (which would strand the
+        // first daemon and let it delete the second one's socket on exit).
+        let _run_lock = match acquire_run_lock(self.socket_path.parent().unwrap_or(Path::new(".")))?
+        {
+            Some(lock) => lock,
+            None => {
+                eprintln!("shard daemon: another daemon is already running");
+                return Ok(());
+            }
+        };
         let _ = std::fs::remove_file(&self.socket_path);
         let listener = UnixListener::bind(&self.socket_path)?;
         eprintln!("shard daemon: listening on {}", self.socket_path.display());
@@ -60,6 +71,24 @@ impl Daemon {
     }
 }
 
+/// Take the run-dir lock that guarantees a single daemon: `None` means another
+/// live daemon already owns the socket. The lock is released when the returned
+/// file is dropped or the process exits.
+fn acquire_run_lock(run_dir: &Path) -> std::io::Result<Option<std::fs::File>> {
+    let path = run_dir.join("daemon.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(err)) => Err(err),
+    }
+}
+
 struct HandlerBridge<B> {
     backend: Arc<B>,
 }
@@ -76,5 +105,27 @@ impl<B: Backend> Handler for HandlerBridge<B> {
 
     async fn watch(&self) -> Option<broadcast::Receiver<Vec<DownloadInfo>>> {
         Some(self.backend.watch().await)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_lock_is_exclusive_and_reusable() {
+        let dir = std::env::temp_dir().join(format!("shard-daemon-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = acquire_run_lock(&dir).unwrap().expect("first lock");
+        assert!(
+            acquire_run_lock(&dir).unwrap().is_none(),
+            "a second daemon must be refused while the first holds the lock"
+        );
+        drop(first);
+        assert!(
+            acquire_run_lock(&dir).unwrap().is_some(),
+            "the lock is reusable once the daemon exits"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -88,12 +88,20 @@ pub fn data_dir() -> PathBuf {
 /// Launch `shard daemon` detached. Best effort: the caller polls the socket
 /// afterwards, so a failed spawn simply ends up timing out.
 fn spawn_daemon() {
-    let _ = Command::new(daemon_binary())
+    let Ok(mut child) = Command::new(daemon_binary())
         .arg("daemon")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .spawn()
+    else {
+        return;
+    };
+    // Reap the child: a long-lived frontend must not accumulate zombies every
+    // time it reconnects and auto-starts a daemon.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
 }
 
 /// Where to find the daemon binary: `$SHARD_DAEMON`, then a `shard` sibling
