@@ -51,6 +51,9 @@ pub struct DownloadOptions {
     /// Alternate URLs serving the same file, tried in order when resolution
     /// or the transfer of the primary url fails hard.
     pub mirrors: Vec<String>,
+    /// Extra request headers (browser context such as Referer or
+    /// User-Agent). Never persisted: they live for the transfer only.
+    pub headers: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -65,7 +68,10 @@ impl DownloadOptions {
     /// True when this download carries auth, cookies or a proxy, demanding its
     /// own dedicated client instead of the download manager's shared one.
     pub fn has_http_extras(&self) -> bool {
-        self.auth.is_some() || !self.cookies.is_empty() || self.proxy.is_some()
+        self.auth.is_some()
+            || !self.cookies.is_empty()
+            || self.proxy.is_some()
+            || !self.headers.is_empty()
     }
 }
 
@@ -88,6 +94,7 @@ impl Default for DownloadOptions {
             cookies: Vec::new(),
             proxy: None,
             mirrors: Vec::new(),
+            headers: Vec::new(),
         }
     }
 }
@@ -159,6 +166,7 @@ impl DownloadManager {
                 options.auth.as_ref(),
                 &options.cookies,
                 options.proxy.as_deref(),
+                &options.headers,
             )?
         } else {
             self.client.clone()

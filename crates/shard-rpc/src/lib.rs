@@ -1,6 +1,13 @@
 /// Wire protocol version. Bump on any breaking change to messages or framing;
 /// peers must reject unknown major versions before reading anything else.
-pub const PROTOCOL_VERSION: u32 = 1;
+///
+/// Version history:
+/// - 1: initial daemon protocol (ping/list/start/watch).
+/// - 2: additive fields only - `start` carries browser request headers,
+///   `version` reports the protocol, and `DownloadInfo` gained filename,
+///   path, mime, speed and eta. Older peers keep working because every new
+///   field is optional on the wire.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 pub mod framing;
 
@@ -16,6 +23,11 @@ pub enum Request {
         connections: Option<u32>,
         #[serde(default)]
         rate_limit: Option<u64>,
+        /// Request context captured by a browser frontend (Cookie, Referer,
+        /// User-Agent, ...). Forwarded to the outbound transfer only: it is
+        /// never stored in the registry, snapshots or logs.
+        #[serde(default)]
+        headers: Vec<(String, String)>,
     },
     List,
     Status {
@@ -37,6 +49,10 @@ pub enum Request {
     Resolve {
         url: String,
     },
+    /// Report the protocol this peer speaks. A daemon that predates this
+    /// request answers with an `unsupported` error, which clients must read
+    /// as protocol 1.
+    Version,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -65,6 +81,11 @@ pub enum Response {
         resolved_url: String,
         content_length: u64,
     },
+    /// Answer to `Request::Version`.
+    Version {
+        protocol: u32,
+        app: String,
+    },
 }
 
 /// State the daemon pushes to `Watch` subscribers. The entries mirror the
@@ -90,6 +111,21 @@ pub struct DownloadInfo {
     pub sha256: String,
     #[serde(default)]
     pub error: Option<String>,
+    /// Resolved file name, best effort while the transfer is still running.
+    #[serde(default)]
+    pub filename: String,
+    /// Absolute path of the file when known (the final path once resolved).
+    #[serde(default)]
+    pub path: String,
+    /// Content type, when the source or the file name discloses one.
+    #[serde(default)]
+    pub mime: Option<String>,
+    /// Current transfer rate in bytes per second (0 when idle or finished).
+    #[serde(default)]
+    pub speed: u64,
+    /// Estimated seconds remaining, when size and speed are both known.
+    #[serde(default)]
+    pub eta: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -109,7 +145,7 @@ mod tests {
 
     #[test]
     fn protocol_version_is_one() {
-        assert_eq!(PROTOCOL_VERSION, 1);
+        assert_eq!(PROTOCOL_VERSION, 2);
     }
 
     #[test]
@@ -121,12 +157,14 @@ mod tests {
                 dest: Some("/tmp/f.bin".into()),
                 connections: Some(8),
                 rate_limit: Some(1024 * 1024),
+                headers: vec![("referer".into(), "https://example.com/".into())],
             },
             Request::Start {
                 url: "https://example.com/g.bin".into(),
                 dest: None,
                 connections: None,
                 rate_limit: None,
+                headers: Vec::new(),
             },
             Request::List,
             Request::Status { id: "1a2b".into() },
@@ -143,6 +181,30 @@ mod tests {
     }
 
     #[test]
+    fn v1_payloads_still_decode_with_defaults() {
+        let start: Request =
+            serde_json::from_str(r#"{"type":"start","url":"https://example.com/f.bin"}"#).unwrap();
+        assert_eq!(
+            start,
+            Request::Start {
+                url: "https://example.com/f.bin".into(),
+                dest: None,
+                connections: None,
+                rate_limit: None,
+                headers: Vec::new(),
+            }
+        );
+        let info: DownloadInfo = serde_json::from_str(
+            r#"{"id":"x","url":"https://example.com/f.bin","status":"downloading"}"#,
+        )
+        .unwrap();
+        assert_eq!(info.filename, "");
+        assert_eq!(info.speed, 0);
+        assert_eq!(info.eta, None);
+        assert_eq!(info.mime, None);
+    }
+
+    #[test]
     fn responses_and_events_round_trip() {
         let info = DownloadInfo {
             id: "1a2b".into(),
@@ -153,6 +215,11 @@ mod tests {
             done_bytes: 512,
             sha256: String::new(),
             error: None,
+            filename: "f.bin".into(),
+            path: "/tmp/f.bin".into(),
+            mime: Some("application/octet-stream".into()),
+            speed: 2048,
+            eta: Some(1),
         };
         for response in [
             Response::Pong,

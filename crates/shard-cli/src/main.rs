@@ -302,6 +302,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 cookies: Vec::new(),
                 proxy: proxy.clone().or_else(|| non_empty(&conf.download.proxy)),
                 mirrors,
+                headers: Vec::new(),
             };
             run_download_cli(opts, style, None).await?;
         }
@@ -399,6 +400,7 @@ async fn batch_cli(file: &std::path::Path) -> anyhow::Result<()> {
             cookies: Vec::new(),
             proxy: non_empty(&conf.download.proxy),
             mirrors: conf.download.mirrors.clone(),
+            headers: Vec::new(),
         };
         println!(
             "[{}/{}] {} -> {}",
@@ -492,6 +494,7 @@ async fn resume_cli(id: &str) -> anyhow::Result<()> {
         cookies: Vec::new(),
         proxy: non_empty(&conf.download.proxy),
         mirrors: conf.download.mirrors.clone(),
+        headers: Vec::new(),
     };
     println!(
         "relaunching {} (partial data resumes via sidecar)",
@@ -792,6 +795,7 @@ async fn redo_cli(id_or_url: &str) -> anyhow::Result<()> {
         cookies: Vec::new(),
         proxy: non_empty(&conf.download.proxy),
         mirrors: conf.download.mirrors.clone(),
+        headers: Vec::new(),
     };
     run_download_cli(opts, style, Some(row.id.clone())).await
 }

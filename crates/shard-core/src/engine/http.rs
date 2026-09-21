@@ -21,32 +21,43 @@ pub struct EngineHttp;
 
 impl EngineHttp {
     pub fn client() -> DownloadResult<HttpClient> {
-        Self::client_with(None, &[], None)
+        Self::client_with(None, &[], None, &[])
     }
 
-    /// Build a client configured with the download's optional auth, cookie
-    /// and proxy settings. `None`/empty mean "no customization"; the shared
-    /// manager client is the common case and only downloads that carry extras
-    /// pay for an individually crafted client.
+    /// Build a client configured with the download's optional auth, cookie,
+    /// header and proxy settings. `None`/empty mean "no customization"; the
+    /// shared manager client is the common case and only downloads that carry
+    /// extras pay for an individually crafted client.
+    ///
+    /// reqwest drops Cookie and Authorization when a redirect crosses hosts,
+    /// so forwarded browser credentials cannot leak to an unrelated origin.
     pub fn client_with(
         auth: Option<&BasicAuth>,
         cookies: &[Cookie],
         proxy: Option<&str>,
+        extra_headers: &[(String, String)],
     ) -> DownloadResult<HttpClient> {
         let mut builder = HttpClient::builder().redirect(RedirectPolicy::limited(10));
+        let mut headers = HeaderMap::new();
         if let Some(auth) = auth {
-            let mut headers = HeaderMap::new();
             headers.insert(
                 AUTHORIZATION,
                 basic_auth_header(&auth.username, &auth.password),
             );
-            if let Some(cookies) = cookie_header(cookies) {
-                headers.insert(COOKIE, HeaderValue::from_str(&cookies)?);
-            }
-            builder = builder.default_headers(headers);
-        } else if let Some(cookies) = cookie_header(cookies) {
-            let mut headers = HeaderMap::new();
+        }
+        if let Some(cookies) = cookie_header(cookies) {
             headers.insert(COOKIE, HeaderValue::from_str(&cookies)?);
+        }
+        for (name, value) in extra_headers {
+            let name = http::HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+                crate::engine::error::DownloadError::InvalidArgument(format!(
+                    "invalid request header name: {name}"
+                ))
+            })?;
+            let value = HeaderValue::from_str(value)?;
+            headers.insert(name, value);
+        }
+        if !headers.is_empty() {
             builder = builder.default_headers(headers);
         }
         if let Some(proxy_url) = proxy {
@@ -161,6 +172,7 @@ mod tests {
                 value: "abc123".into(),
             }],
             None,
+            &[],
         )
         .expect("client builds");
         let response = client.get(server.url()).send().await.expect("request ok");
@@ -191,7 +203,8 @@ mod tests {
         let (proxy_addr, seen) = spawn_mock_proxy().await;
         let proxy_url = format!("http://{proxy_addr}");
 
-        let client = EngineHttp::client_with(None, &[], Some(&proxy_url)).expect("client builds");
+        let client =
+            EngineHttp::client_with(None, &[], Some(&proxy_url), &[]).expect("client builds");
         let resp = client
             .get(server.url())
             .send()
