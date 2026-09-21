@@ -61,6 +61,60 @@ pub fn control_socket_path() -> PathBuf {
     data_dir().join("run").join(shard_daemon::SOCKET_NAME)
 }
 
+/// A control action the CLI can route through the daemon.
+#[derive(Clone, Copy)]
+pub enum DaemonControl {
+    Pause,
+    Resume,
+    Cancel,
+}
+
+/// Send a control action to the running daemon, resolving `needle` (id or url)
+/// against its live download list. Returns `None` when no daemon is listening.
+pub async fn control(
+    needle: &str,
+    action: DaemonControl,
+) -> anyhow::Result<Option<shard_rpc::Response>> {
+    let socket = control_socket_path();
+    let mut client = match shard_socket::Client::connect(&socket).await {
+        Ok(client) => client,
+        Err(_) => return Ok(None),
+    };
+    let id = match client.request(&Request::List).await? {
+        Response::List { downloads } => downloads
+            .iter()
+            .rev()
+            .find(|download| download.id == needle || download.url == needle)
+            .map(|download| download.id.clone()),
+        other => anyhow::bail!("unexpected daemon reply to list: {other:?}"),
+    };
+    let Some(id) = id else {
+        return Ok(Some(Response::Error {
+            code: "not_found".into(),
+            message: format!("no download matches {needle:?}"),
+        }));
+    };
+    let request = match action {
+        DaemonControl::Pause => Request::Pause { id },
+        DaemonControl::Resume => Request::Resume { id },
+        DaemonControl::Cancel => Request::Cancel { id },
+    };
+    Ok(Some(client.request(&request).await?))
+}
+
+/// The daemon's live download list, or `None` when it is not listening.
+pub async fn live_downloads() -> anyhow::Result<Option<Vec<DownloadInfo>>> {
+    let socket = control_socket_path();
+    let mut client = match shard_socket::Client::connect(&socket).await {
+        Ok(client) => client,
+        Err(_) => return Ok(None),
+    };
+    match client.request(&Request::List).await? {
+        Response::List { downloads } => Ok(Some(downloads)),
+        other => anyhow::bail!("unexpected daemon reply to list: {other:?}"),
+    }
+}
+
 /// Run the `shard daemon` subcommand: own the download engine, the registry,
 /// history and the control socket until interrupted.
 pub async fn run() -> anyhow::Result<()> {

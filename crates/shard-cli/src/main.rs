@@ -307,16 +307,43 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             run_download_cli(opts, style, None).await?;
         }
         Command::List => live_list_cli(json_output).await?,
-        Command::Status { id } => status_cli(id.as_deref(), json_output)?,
-        Command::Pause { id } => {
-            send_control(&id, crate::cli::control::ControlCommand::Pause)?;
-            println!("paused {id}");
-        }
+        Command::Status { id } => status_cli(id.as_deref(), json_output).await?,
+        Command::Pause { id } => match daemon::control(&id, daemon::DaemonControl::Pause).await? {
+            Some(shard_rpc::Response::Ack { .. }) => println!("paused {id}"),
+            Some(shard_rpc::Response::Error { .. }) => {
+                send_control(&id, crate::cli::control::ControlCommand::Pause)?;
+                println!("paused {id}");
+            }
+            Some(other) => anyhow::bail!("unexpected daemon reply: {other:?}"),
+            None => {
+                send_control(&id, crate::cli::control::ControlCommand::Pause)?;
+                println!("paused {id}");
+            }
+        },
         Command::Cancel { id } => {
-            send_control(&id, crate::cli::control::ControlCommand::Cancel)?;
-            println!("cancelled {id}");
+            match daemon::control(&id, daemon::DaemonControl::Cancel).await? {
+                Some(shard_rpc::Response::Ack { .. }) => println!("cancelled {id}"),
+                Some(shard_rpc::Response::Error { .. }) => {
+                    send_control(&id, crate::cli::control::ControlCommand::Cancel)?;
+                    println!("cancelled {id}");
+                }
+                Some(other) => anyhow::bail!("unexpected daemon reply: {other:?}"),
+                None => {
+                    send_control(&id, crate::cli::control::ControlCommand::Cancel)?;
+                    println!("cancelled {id}");
+                }
+            }
         }
-        Command::Resume { id } => resume_cli(&id).await?,
+        Command::Resume { id } => {
+            match daemon::control(&id, daemon::DaemonControl::Resume).await? {
+                Some(shard_rpc::Response::Ack { .. }) => println!("resumed {id}"),
+                Some(shard_rpc::Response::Error { code, .. }) if code == "not_running" => {
+                    daemon_reattach(&id).await?;
+                }
+                Some(shard_rpc::Response::Error { .. }) | None => resume_cli(&id).await?,
+                Some(other) => anyhow::bail!("unexpected daemon reply: {other:?}"),
+            }
+        }
         Command::History => history_cli()?,
         Command::Redo { id_or_url } => redo_cli(&id_or_url).await?,
         Command::Open { id_or_url } => open_cli(&id_or_url)?,
@@ -513,7 +540,28 @@ fn send_control(id: &str, command: crate::cli::control::ControlCommand) -> anyho
     Ok(())
 }
 
-fn list_cli(json_output: bool) -> anyhow::Result<()> {
+async fn list_cli(json_output: bool) -> anyhow::Result<()> {
+    // A running daemon is authoritative: the registry on disk lags behind
+    // control actions such as pause until the transfer ends.
+    if let Some(downloads) = daemon::live_downloads().await? {
+        let rows: Vec<crate::cli::format::LiveRow> = downloads
+            .iter()
+            .rev()
+            .map(crate::cli::format::live_row)
+            .collect();
+        if json_output {
+            crate::cli::format::print_json(&rows)?;
+            return Ok(());
+        }
+        println!("{:<22} {:<11} {:<12} DEST", "ID", "STATUS", "LIVE");
+        for row in rows {
+            println!(
+                "{:<22} {:<11} {:<12} {}",
+                row.id, row.status, row.live, row.dest
+            );
+        }
+        return Ok(());
+    }
     let store = registry::Registry::load();
     if store.entries.is_empty() {
         println!("no downloads registered yet");
@@ -543,16 +591,61 @@ async fn live_list_cli(json_output: bool) -> anyhow::Result<()> {
     // Live tty view with progress is only meaningful on a terminal, off the
     // registry disk path; otherwise keep the static table/json output.
     if json_output || !std::io::stdout().is_terminal() {
-        return list_cli(json_output);
+        return list_cli(json_output).await;
     }
     let style = resolve_style(None, None)?;
     if crate::cli::live::run_live_list(style).await? {
         return Ok(());
     }
-    list_cli(false)
+    list_cli(false).await
 }
 
-fn status_cli(id: Option<&str>, json_output: bool) -> anyhow::Result<()> {
+async fn status_cli(id: Option<&str>, json_output: bool) -> anyhow::Result<()> {
+    // Prefer the daemon's live view: it knows about paused transfers and
+    // current byte counts that the registry does not record.
+    if let Some(downloads) = daemon::live_downloads().await? {
+        let found = match id {
+            Some(needle) => downloads
+                .iter()
+                .rev()
+                .find(|download| download.id == needle || download.url == needle),
+            None => downloads.iter().rev().find(|download| {
+                matches!(
+                    download.status,
+                    shard_rpc::DownloadStatus::Downloading | shard_rpc::DownloadStatus::Paused
+                )
+            }),
+        };
+        if let Some(info) = found {
+            if json_output {
+                crate::cli::format::print_json(info)?;
+                return Ok(());
+            }
+            println!("id:       {}", info.id);
+            println!("url:      {}", info.url);
+            println!("filename: {}", info.filename);
+            println!("dest:     {}", info.dest);
+            if !info.path.is_empty() {
+                println!("path:     {}", info.path);
+            }
+            if let Some(mime) = &info.mime {
+                println!("mime:     {mime}");
+            }
+            println!("status:   {:?}", info.status);
+            println!("bytes:    {} / {}", info.done_bytes, info.size);
+            if info.speed > 0 {
+                println!("speed:    {}/s", info.speed);
+            }
+            if let Some(eta) = info.eta {
+                println!("eta:      {eta}s");
+            }
+            return Ok(());
+        }
+        if id.is_none() {
+            println!("no active downloads; use `shard list` to see history");
+            return Ok(());
+        }
+    }
     let store = registry::Registry::load();
     let needle = match id {
         Some(id) => id.to_string(),
@@ -595,6 +688,26 @@ fn status_cli(id: Option<&str>, json_output: bool) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// Re-request a daemon-known download after a restart: the daemon owns no
+/// controller for it any more, so it resumes from the sidecar under a new id.
+async fn daemon_reattach(id: &str) -> anyhow::Result<()> {
+    let store = registry::Registry::load();
+    let entry = store
+        .by_id_or_url(id)
+        .ok_or_else(|| anyhow::anyhow!("no download matches {id:?}"))?;
+    let dest = entry
+        .final_dest
+        .clone()
+        .unwrap_or_else(|| entry.dest.clone());
+    match daemon::attach_download(&entry.url, Some(&dest.to_string_lossy()), None, None).await? {
+        daemon::Attach::Started(new_id) => {
+            println!("resumed {} in the daemon as {new_id}", entry.id);
+            Ok(())
+        }
+        daemon::Attach::Unreachable => resume_cli(id).await,
+    }
 }
 
 async fn run_download_cli(
