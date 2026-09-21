@@ -178,6 +178,12 @@ fn run_bridge() -> io::Result<()> {
                     return;
                 };
                 let _ = relay_watch(&runtime, &frames_tx);
+                // The watch stream is the frontend's lifeline: once the daemon
+                // closes it, leaving the port open would make the browser look
+                // connected to a dead bridge. Give the writer a moment to flush
+                // the last frame, then close the port by exiting.
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                std::process::exit(0);
             });
         } else {
             relay_request(&runtime, &request, &frames_tx)?;
