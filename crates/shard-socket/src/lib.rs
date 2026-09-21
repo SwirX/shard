@@ -229,6 +229,11 @@ mod tests {
             done_bytes: 1024,
             sha256: String::new(),
             error: None,
+            filename: "one".into(),
+            path: "/tmp/one".into(),
+            mime: None,
+            speed: 0,
+            eta: None,
         };
         let (bus, _) = broadcast::channel(16);
         let handler: Arc<dyn Handler> = Arc::new(WatchHandler {

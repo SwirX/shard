@@ -149,6 +149,11 @@ mod tests {
             done_bytes,
             sha256: String::new(),
             error: None,
+            filename: "f.bin".into(),
+            path: "/tmp/f.bin".into(),
+            mime: None,
+            speed: 0,
+            eta: None,
         }
     }
 

@@ -11,7 +11,7 @@ use shard_core::engine::{
 use shard_daemon::{Backend, Daemon};
 use shard_rpc::{DownloadInfo, DownloadStatus, Request, Response};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
@@ -44,6 +44,7 @@ pub async fn attach_download(
             dest: dest.map(|value| value.to_string()),
             connections,
             rate_limit: rate,
+            headers: Vec::new(),
         })
         .await?
     {
@@ -80,6 +81,8 @@ struct DaemonState {
     history: Arc<Mutex<History>>,
     controllers: Arc<Mutex<HashMap<String, Controller>>>,
     live_bytes: Arc<Mutex<HashMap<String, (u64, u64)>>>,
+    /// Smoothed transfer rate per download, updated as progress arrives.
+    speeds: Arc<Mutex<HashMap<String, SpeedSample>>>,
     global_limit: Option<RateLimiter>,
     bus: broadcast::Sender<Vec<DownloadInfo>>,
 }
@@ -136,6 +139,7 @@ impl DaemonBackend {
                 history: Arc::new(Mutex::new(history)),
                 controllers: Arc::new(Mutex::new(HashMap::new())),
                 live_bytes: Arc::new(Mutex::new(HashMap::new())),
+                speeds: Arc::new(Mutex::new(HashMap::new())),
                 global_limit,
                 bus,
             },
@@ -181,9 +185,20 @@ impl DaemonBackend {
         url: &str,
         dest: Option<String>,
         rate_limit: Option<u64>,
+        headers: Vec<(String, String)>,
     ) -> Response {
-        let id = new_id();
+        if let Err(rejection) = validate_source_url(url) {
+            return rejection.into_response();
+        }
         let (dest_path, routing) = self.resolve_dest(dest);
+        if let Err(rejection) = validate_destination(&dest_path) {
+            return rejection.into_response();
+        }
+        let context = match validate_browser_context(headers) {
+            Ok(context) => context,
+            Err(rejection) => return rejection.into_response(),
+        };
+        let id = new_id();
         let options = DownloadOptions {
             url: url.to_string(),
             dest_path: dest_path.clone(),
@@ -198,9 +213,10 @@ impl DaemonBackend {
             rate_limit_bytes_per_sec: rate_limit.unwrap_or(self.conf.download.rate_limit),
             global_limiter: self.state.global_limit.clone(),
             auth: daemon_auth(&self.conf),
-            cookies: Vec::new(),
+            cookies: context.cookies,
             proxy: non_empty_daemon(&self.conf.download.proxy),
             mirrors: self.conf.download.mirrors.clone(),
+            headers: context.headers,
         };
         let (progress_tx, mut progress_rx) = mpsc::channel(1024);
         let handle = match self.manager.start(&options, Some(progress_tx)) {
@@ -302,12 +318,18 @@ impl DaemonBackend {
     }
 
     async fn status(&self, needle: &str) -> Response {
+        let speeds = self.state.speeds.lock().await;
         let controllers = self.state.controllers.lock().await;
         let live = self.state.live_bytes.lock().await;
         let registry = self.state.registry.lock().await;
         match registry.by_id_or_url(needle) {
             Some(entry) => Response::Status {
-                download: Some(to_info(entry, &controllers, live.get(&entry.id).copied())),
+                download: Some(to_info(
+                    entry,
+                    &controllers,
+                    live.get(&entry.id).copied(),
+                    &speeds,
+                )),
             },
             None => Response::Status { download: None },
         }
@@ -336,10 +358,11 @@ impl DaemonBackend {
     }
 
     async fn current_snapshot(&self) -> Vec<DownloadInfo> {
+        let speeds = self.state.speeds.lock().await;
         let controllers = self.state.controllers.lock().await;
         let live = self.state.live_bytes.lock().await;
         let registry = self.state.registry.lock().await;
-        snapshot_info(&registry.entries, &controllers, &live)
+        snapshot_info(&registry.entries, &controllers, &live, &speeds)
     }
 }
 
@@ -352,14 +375,19 @@ impl Backend for DaemonBackend {
                 url,
                 dest,
                 rate_limit,
+                headers,
                 ..
-            } => self.start_download(&url, dest, rate_limit).await,
+            } => self.start_download(&url, dest, rate_limit, headers).await,
             Request::List => self.list().await,
             Request::Status { id } => self.status(&id).await,
             Request::Pause { id } => self.control(&id, Controller::pause).await,
             Request::Resume { id } => self.control(&id, Controller::resume).await,
             Request::Cancel { id } => self.control(&id, Controller::cancel).await,
             Request::Resolve { url } => self.resolve_url(&url).await,
+            Request::Version => Response::Version {
+                protocol: shard_rpc::PROTOCOL_VERSION,
+                app: format!("shard {}", env!("CARGO_PKG_VERSION")),
+            },
             Request::Watch => Response::Error {
                 code: "watch_via_socket".into(),
                 message: "the transport streams Watch snapshots itself".into(),
@@ -376,10 +404,19 @@ impl Backend for DaemonBackend {
     }
 }
 
+/// Smoothed transfer rate for one download, fed by successive snapshots.
+#[derive(Clone, Copy, Default)]
+struct SpeedSample {
+    done: u64,
+    at: Option<Instant>,
+    speed: u64,
+}
+
 fn to_info(
     entry: &Entry,
     controllers: &HashMap<String, Controller>,
     live: Option<(u64, u64)>,
+    speeds: &HashMap<String, SpeedSample>,
 ) -> DownloadInfo {
     let paused = entry.status == EntryStatus::Downloading
         && controllers
@@ -396,6 +433,26 @@ fn to_info(
         }
     };
     let (size, done_bytes) = live.unwrap_or((0, 0));
+    let filename = entry
+        .final_dest
+        .as_ref()
+        .and_then(|path| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .or_else(|| file_name_from_url(&entry.url))
+        .unwrap_or_else(|| "download".to_string());
+    let path = entry
+        .final_dest
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let speed = match status {
+        DownloadStatus::Downloading => speeds
+            .get(&entry.id)
+            .map(|sample| sample.speed)
+            .unwrap_or(0),
+        _ => 0,
+    };
+    let eta = (size > done_bytes && speed > 0).then(|| (size - done_bytes).div_ceil(speed));
     DownloadInfo {
         id: entry.id.clone(),
         url: entry.url.clone(),
@@ -405,39 +462,116 @@ fn to_info(
         done_bytes,
         sha256: String::new(),
         error: None,
+        filename: filename.clone(),
+        path,
+        mime: mime_from_name(&filename),
+        speed,
+        eta,
     }
+}
+
+/// Last path component of a URL, when it looks like a file name.
+fn file_name_from_url(url: &str) -> Option<String> {
+    let path = url.split(['?', '#']).next()?;
+    let name = path.rsplit('/').next()?;
+    (!name.is_empty() && name.contains('.')).then(|| name.to_string())
+}
+
+/// Best-effort content type from the resolved file name.
+fn mime_from_name(name: &str) -> Option<String> {
+    let extension = name.rsplit_once('.')?.1.to_ascii_lowercase();
+    let mime = match extension.as_str() {
+        "mp4" | "m4v" => "video/mp4",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "avi" => "video/x-msvideo",
+        "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
+        "wav" => "audio/wav",
+        "ogg" | "oga" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "gif" => "image/gif",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "gz" | "tgz" => "application/gzip",
+        "xz" => "application/x-xz",
+        "zst" => "application/zstd",
+        "tar" => "application/x-tar",
+        "iso" => "application/x-iso9660-image",
+        "json" => "application/json",
+        "txt" | "md" => "text/plain",
+        "m3u8" => "application/vnd.apple.mpegurl",
+        "mpd" => "application/dash+xml",
+        "parquet" => "application/vnd.apache.parquet",
+        _ => return None,
+    };
+    Some(mime.to_string())
 }
 
 fn snapshot_info(
     entries: &[Entry],
     controllers: &HashMap<String, Controller>,
     live: &HashMap<String, (u64, u64)>,
+    speeds: &HashMap<String, SpeedSample>,
 ) -> Vec<DownloadInfo> {
     entries
         .iter()
-        .map(|entry| to_info(entry, controllers, live.get(&entry.id).copied()))
+        .map(|entry| to_info(entry, controllers, live.get(&entry.id).copied(), speeds))
         .collect()
 }
 
 async fn emit_snapshot(state: &DaemonState, id: &str, total: u64, done: u64, finished: bool) {
+    {
+        let mut speeds = state.speeds.lock().await;
+        let now = Instant::now();
+        let sample = speeds.entry(id.to_string()).or_default();
+        if finished {
+            sample.speed = 0;
+        } else if let Some(at) = sample.at {
+            let elapsed = now.duration_since(at).as_secs_f64();
+            if elapsed >= 0.2 {
+                let instant = done.saturating_sub(sample.done) as f64 / elapsed;
+                sample.speed = if sample.speed == 0 {
+                    instant as u64
+                } else {
+                    (sample.speed as f64 * 0.7 + instant * 0.3) as u64
+                };
+                sample.done = done;
+                sample.at = Some(now);
+            }
+        } else {
+            sample.done = done;
+            sample.at = Some(now);
+        }
+    }
+    let speeds = state.speeds.lock().await;
     let controllers = state.controllers.lock().await;
     let mut live = state.live_bytes.lock().await;
     if !finished {
         live.insert(id.to_string(), (total, done));
     }
     let registry = state.registry.lock().await;
-    let snapshot = snapshot_info(&registry.entries, &controllers, &live);
+    let snapshot = snapshot_info(&registry.entries, &controllers, &live, &speeds);
     let _ = state.bus.send(snapshot);
 }
 
 /// Push the current view to every watcher without touching live progress.
 async fn broadcast_snapshot(state: &DaemonState) {
+    let speeds = state.speeds.lock().await;
     let controllers = state.controllers.lock().await;
     let live = state.live_bytes.lock().await;
     let registry = state.registry.lock().await;
-    let _ = state
-        .bus
-        .send(snapshot_info(&registry.entries, &controllers, &live));
+    let _ = state.bus.send(snapshot_info(
+        &registry.entries,
+        &controllers,
+        &live,
+        &speeds,
+    ));
 }
 
 async fn complete_download(
@@ -490,6 +624,129 @@ async fn complete_download(
     });
     state.controllers.lock().await.remove(&entry.id);
     emit_snapshot(state, &entry.id, 0, 0, true).await;
+}
+
+/// A rejected request, small enough that clippy keeps quiet and converted to
+/// a protocol error only at the edge.
+#[derive(Debug)]
+struct Rejection {
+    code: &'static str,
+    message: String,
+}
+
+impl Rejection {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn into_response(self) -> Response {
+        Response::Error {
+            code: self.code.into(),
+            message: self.message,
+        }
+    }
+}
+
+/// Browser request context split into what the engine understands.
+struct BrowserContext {
+    cookies: Vec<shard_core::engine::http::Cookie>,
+    headers: Vec<(String, String)>,
+}
+
+/// Only plain http(s) sources are accepted: the engine must never be pointed
+/// at file:// or other local schemes through the daemon socket.
+fn validate_source_url(url: &str) -> Result<(), Rejection> {
+    let trimmed = url.trim();
+    let plain_http = trimmed.starts_with("http://") || trimmed.starts_with("https://");
+    if !plain_http
+        || trimmed.len() > 8192
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(Rejection::new(
+            "invalid_url",
+            "only plain http(s) urls are accepted",
+        ));
+    }
+    Ok(())
+}
+
+/// The daemon writes wherever it is told, so a destination must be absolute
+/// and must not climb out of itself with `..` components.
+fn validate_destination(path: &Path) -> Result<(), Rejection> {
+    let climbs = path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir));
+    if !path.is_absolute() || climbs {
+        return Err(Rejection::new(
+            "invalid_dest",
+            "destination must be an absolute path without '..'",
+        ));
+    }
+    Ok(())
+}
+
+const MAX_FORWARDED_HEADERS: usize = 16;
+const MAX_HEADER_VALUE: usize = 8 * 1024;
+
+/// Headers a browser may forward for its own request, and the only ones
+/// accepted: anything else (notably Authorization) is refused so a frontend
+/// cannot smuggle credentials past the daemon's own auth configuration.
+const FORWARDED_HEADERS: &[&str] = &[
+    "accept",
+    "accept-language",
+    "cookie",
+    "origin",
+    "referer",
+    "user-agent",
+];
+
+/// Split browser context into engine cookies and plain headers, rejecting
+/// anything that could inject extra request lines or unexpected headers.
+fn validate_browser_context(headers: Vec<(String, String)>) -> Result<BrowserContext, Rejection> {
+    if headers.len() > MAX_FORWARDED_HEADERS {
+        return Err(Rejection::new(
+            "invalid_headers",
+            format!("at most {MAX_FORWARDED_HEADERS} headers may be forwarded"),
+        ));
+    }
+    let mut context = BrowserContext {
+        cookies: Vec::new(),
+        headers: Vec::new(),
+    };
+    for (name, value) in headers {
+        let name = name.trim().to_ascii_lowercase();
+        if !FORWARDED_HEADERS.contains(&name.as_str()) {
+            return Err(Rejection::new(
+                "invalid_headers",
+                format!("header {name:?} may not be forwarded"),
+            ));
+        }
+        if value.len() > MAX_HEADER_VALUE || value.chars().any(|c| c.is_control()) {
+            return Err(Rejection::new(
+                "invalid_headers",
+                format!("header {name:?} has an invalid value"),
+            ));
+        }
+        if name == "cookie" {
+            for pair in value.split(';') {
+                let pair = pair.trim();
+                if pair.is_empty() {
+                    continue;
+                }
+                let (cookie_name, cookie_value) = pair.split_once('=').unwrap_or((pair, ""));
+                context.cookies.push(shard_core::engine::http::Cookie {
+                    name: cookie_name.trim().to_string(),
+                    value: cookie_value.trim().to_string(),
+                });
+            }
+        } else {
+            context.headers.push((name, value));
+        }
+    }
+    Ok(context)
 }
 
 fn expand_tilde(path: &str) -> PathBuf {
@@ -613,5 +870,93 @@ mod tests {
             server.request_count() > after_miss,
             "an expired cache entry must be refreshed from the remote"
         );
+    }
+
+    fn entry(url: &str, final_dest: Option<&str>) -> Entry {
+        Entry {
+            id: "dl-1".into(),
+            url: url.into(),
+            dest: PathBuf::from("/tmp/downloads"),
+            final_dest: final_dest.map(PathBuf::from),
+            status: EntryStatus::Downloading,
+            pid: 1,
+            started_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn only_plain_http_sources_are_accepted() {
+        assert!(validate_source_url("https://example.com/a.bin").is_ok());
+        assert!(validate_source_url("http://127.0.0.1:8080/a.bin").is_ok());
+        assert!(validate_source_url("file:///etc/passwd").is_err());
+        assert!(validate_source_url("ftp://example.com/a").is_err());
+        assert!(validate_source_url("https://example.com/a b").is_err());
+        assert!(validate_source_url("https://example.com/\r\nX: y").is_err());
+    }
+
+    #[test]
+    fn destinations_must_be_absolute_and_cannot_climb() {
+        assert!(validate_destination(Path::new("/home/user/Downloads")).is_ok());
+        assert!(validate_destination(Path::new("relative/dir")).is_err());
+        assert!(validate_destination(Path::new("/home/user/../etc")).is_err());
+    }
+
+    #[test]
+    fn browser_context_splits_cookies_and_rejects_credentials() {
+        let context = validate_browser_context(vec![
+            ("Cookie".into(), "session=abc; theme=dark".into()),
+            ("Referer".into(), "https://example.com/page".into()),
+        ])
+        .expect("context is valid");
+        assert_eq!(context.cookies.len(), 2);
+        assert_eq!(context.cookies[0].name, "session");
+        assert_eq!(context.cookies[1].value, "dark");
+        assert_eq!(
+            context.headers,
+            vec![("referer".into(), "https://example.com/page".into())]
+        );
+
+        assert!(
+            validate_browser_context(vec![("Authorization".into(), "Bearer x".into())]).is_err()
+        );
+        assert!(
+            validate_browser_context(vec![("Cookie".into(), "a=b\r\nX-Evil: 1".into())]).is_err()
+        );
+        let too_many: Vec<(String, String)> =
+            (0..17).map(|i| (format!("x{i}"), "v".into())).collect();
+        assert!(validate_browser_context(too_many).is_err());
+    }
+
+    #[test]
+    fn info_carries_filename_mime_speed_and_eta() {
+        let entry = entry("https://example.com/files/archive.zip?token=1", None);
+        let mut speeds = HashMap::new();
+        speeds.insert(
+            "dl-1".to_string(),
+            SpeedSample {
+                done: 1_000,
+                at: None,
+                speed: 2_000,
+            },
+        );
+        let info = to_info(&entry, &HashMap::new(), Some((10_000, 4_000)), &speeds);
+        assert_eq!(info.filename, "archive.zip");
+        assert_eq!(info.mime.as_deref(), Some("application/zip"));
+        assert_eq!(info.speed, 2_000);
+        assert_eq!(info.eta, Some(3));
+    }
+
+    #[test]
+    fn final_destination_wins_over_the_url_name() {
+        let entry = entry(
+            "https://example.com/a.bin",
+            Some("/tmp/downloads/Other/real-name.mp4"),
+        );
+        let info = to_info(&entry, &HashMap::new(), None, &HashMap::new());
+        assert_eq!(info.filename, "real-name.mp4");
+        assert_eq!(info.path, "/tmp/downloads/Other/real-name.mp4");
+        assert_eq!(info.mime.as_deref(), Some("video/mp4"));
+        assert_eq!(info.eta, None);
     }
 }
