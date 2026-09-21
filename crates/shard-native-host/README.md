@@ -23,6 +23,10 @@ scopes the write.
 The manifest-registered binary must be absolute and unchanged after
 registration — rebuild in place or re-run `install`.
 
+`shard-native-host status` lists every registered manifest with the binary it
+points at (flagged `MISSING` when that binary no longer exists) and the allowed
+extension ids. `shard-native-host uninstall [--browser ...]` removes them.
+
 ## Message contract
 
 Transport is native-messaging framing: a `u32` native-endian byte length
@@ -32,19 +36,32 @@ tagged with `"type"` (snake_case). The host accepts these incoming types:
 | type          | fields                                  | daemon reply           |
 | ------------- | --------------------------------------- | ---------------------- |
 | `ping`        | —                                        | `pong`                 |
-| `start`       | `url`, `dest`?, `connections`?, `rate_limit`? | `started` (id) / error |
+| `start`       | `url`, `dest`?, `connections`?, `rate_limit`?, `headers`? | `started` (id) / error |
 | `list`        | —                                        | `list` (downloads)     |
 | `status`      | `id` (id or url)                        | `status` (download?)   |
 | `pause`       | `id`                                     | `ack` / error          |
 | `resume`      | `id`                                     | `ack` / error          |
 | `cancel`      | `id`                                     | `ack` / error          |
 | `watch`       | —                                        | snapshots (see below)  |
+| `version`     | —                                        | `version` (protocol, app) |
 
 Optional `start` fields are forwarded verbatim; omitted ones fall back to the
 daemon's own `shard.conf`, so an unset `rate_limit` uses the configured cap
 (`0` means unlimited).
 
-Responses use `pong`, `started`, `list`, `status`, `ack` and `error` types.
+`headers` is the request context a browser captured for the URL (an array of
+`[name, value]` pairs). The daemon accepts only `cookie`, `referer`,
+`user-agent`, `accept`, `accept-language` and `origin`; `cookie` is split into
+the engine's cookie jar and the rest are attached to the outbound transfer.
+They are never stored, echoed in snapshots or written to logs. Anything else
+(notably `authorization`) is rejected with `invalid_headers`.
+
+`DownloadInfo` entries in `list`, `status` and `snapshot` carry `id`, `url`,
+`dest`, `status`, `size`, `done_bytes`, `sha256`, `error` and, since protocol
+2, `filename`, `path`, `mime`, `speed` (bytes/s) and `eta` (seconds).
+
+Responses use `pong`, `started`, `list`, `status`, `ack`, `version` and
+`error` types.
 An `error` carries `code` and `message`; the host synthesises
 `code: "daemon_unreachable"` / `"daemon_error"` when the daemon cannot be
 reached or its transport fails.
@@ -54,6 +71,15 @@ pushes a `snapshot` event (`downloads: Vector<DownloadInfo>`) immediately
 and on every state change, until the connection closes. When the daemon is
 unreachable the host emits a single empty snapshot and the browser should
 treat it as "no daemon".
+
+## Protocol versioning
+
+`shard-rpc` defines `PROTOCOL_VERSION` (currently 2). Ask the daemon with a
+`version` request: it answers `{"type":"version","protocol":2,"app":"shard 1.3.0"}`.
+A daemon that predates the request answers with an `unsupported` error, which
+clients must read as protocol 1. Version 2 only added optional fields, so a v1
+client keeps working against a v2 daemon and the other way round; a peer must
+refuse to act when the reported protocol is lower than what it needs.
 
 ## Daemon lifecycle
 

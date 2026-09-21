@@ -8,5 +8,7 @@
 pub mod manifests;
 pub mod native_messaging;
 
-pub use manifests::{Browser, HOST_NAME, install, manifest};
+pub use manifests::{
+    Browser, HOST_NAME, InstalledHost, install, installed, manifest, manifest_path, uninstall,
+};
 pub use native_messaging::{MAX_MESSAGE_BYTES, read_frame, write_frame};
