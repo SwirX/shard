@@ -28,16 +28,25 @@ enum Command {
         #[arg(long, value_enum, help = "only write the manifest for this browser")]
         browser: Option<Browser>,
     },
+    /// Remove the native-messaging manifests registered for this host.
+    Uninstall {
+        #[arg(long, value_enum, help = "only remove the manifest for this browser")]
+        browser: Option<Browser>,
+    },
+    /// Show where the host is registered and whether it still resolves.
+    Status,
 }
 
 /// Relay requests between the browser's native-messaging pipe and the daemon,
-/// or act on the `install` subcommand when given.
+/// or act on one of the manifest subcommands when given.
 fn main() -> io::Result<()> {
     let cli = Cli::parse_from(strip_caller_origin(std::env::args_os().collect()));
-    if let Some(Command::Install { extension, browser }) = cli.command {
-        return install(&extension, browser);
+    match cli.command {
+        Some(Command::Install { extension, browser }) => install(&extension, browser),
+        Some(Command::Uninstall { browser }) => uninstall(browser),
+        Some(Command::Status) => status(),
+        None => run_bridge(),
     }
-    run_bridge()
 }
 
 /// Chromium launches a native-messaging host with the caller origin as its
@@ -61,6 +70,49 @@ fn install(extensions: &[String], browser: Option<Browser>) -> io::Result<()> {
     for browser in browsers {
         let file = shard_native_host::install(browser, &host_path, extensions)?;
         println!("{} -> {}", browser_short(browser), file.display());
+    }
+    Ok(())
+}
+
+fn uninstall(browser: Option<Browser>) -> io::Result<()> {
+    let browsers = match browser {
+        Some(browser) => vec![browser],
+        None => vec![Browser::Firefox, Browser::Chrome, Browser::Chromium],
+    };
+    for browser in browsers {
+        match shard_native_host::uninstall(browser)? {
+            Some(path) => println!("{}: removed {}", browser_short(browser), path.display()),
+            None => println!("{}: nothing registered", browser_short(browser)),
+        }
+    }
+    Ok(())
+}
+
+fn status() -> io::Result<()> {
+    let installed = shard_native_host::installed();
+    if installed.is_empty() {
+        println!("no native-messaging manifests registered");
+        return Ok(());
+    }
+    for host in installed {
+        println!(
+            "{}: {}",
+            browser_short(host.browser),
+            host.manifest_path.display()
+        );
+        match host.host_path {
+            Some(path) => println!(
+                "  host: {} ({})",
+                path.display(),
+                if host.host_exists {
+                    "present"
+                } else {
+                    "MISSING"
+                }
+            ),
+            None => println!("  host: <not set>"),
+        }
+        println!("  allowed: {}", host.allowed.join(", "));
     }
     Ok(())
 }

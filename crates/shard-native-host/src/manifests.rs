@@ -64,6 +64,11 @@ pub fn manifest(browser: Browser, host_path: &Path, extensions: &[String]) -> se
     }
 }
 
+/// Where a browser looks for this host's manifest.
+pub fn manifest_path(browser: Browser) -> PathBuf {
+    browser.manifest_dir().join(format!("{HOST_NAME}.json"))
+}
+
 /// Write the manifest for `browser` next to the given host binary, returning
 /// the file path written.
 pub fn install(
@@ -71,13 +76,80 @@ pub fn install(
     host_path: &Path,
     extensions: &[String],
 ) -> std::io::Result<PathBuf> {
-    let dir = browser.manifest_dir();
-    std::fs::create_dir_all(&dir)?;
-    let file = dir.join(format!("{HOST_NAME}.json"));
+    let file = manifest_path(browser);
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
     let contents = serde_json::to_vec_pretty(&manifest(browser, host_path, extensions))
         .expect("manifest always serializes");
     std::fs::write(&file, contents)?;
     Ok(file)
+}
+
+/// Remove this host from a browser's manifest directory. Returns the removed
+/// path, or `None` when nothing was registered.
+pub fn uninstall(browser: Browser) -> std::io::Result<Option<PathBuf>> {
+    let file = manifest_path(browser);
+    match std::fs::remove_file(&file) {
+        Ok(()) => Ok(Some(file)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// One registered manifest, as discovered on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledHost {
+    pub browser: Browser,
+    pub manifest_path: PathBuf,
+    /// Host binary the manifest points at, when the file is readable.
+    pub host_path: Option<PathBuf>,
+    /// Whether that binary still exists (a moved build breaks the host).
+    pub host_exists: bool,
+    /// Extension ids or origins allowed to talk to it.
+    pub allowed: Vec<String>,
+}
+
+impl InstalledHost {
+    fn read(browser: Browser) -> Option<Self> {
+        let manifest_path = manifest_path(browser);
+        let contents = std::fs::read(&manifest_path).ok()?;
+        let value: serde_json::Value = serde_json::from_slice(&contents).ok()?;
+        Some(Self::from_manifest(browser, manifest_path, &value))
+    }
+
+    fn from_manifest(browser: Browser, manifest_path: PathBuf, value: &serde_json::Value) -> Self {
+        let host_path = value
+            .get("path")
+            .and_then(|path| path.as_str())
+            .map(PathBuf::from);
+        let host_exists = host_path.as_ref().is_some_and(|path| path.exists());
+        let allowed = value
+            .get("allowed_extensions")
+            .or_else(|| value.get("allowed_origins"))
+            .and_then(|list| list.as_array())
+            .map(|list| {
+                list.iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            browser,
+            manifest_path,
+            host_path,
+            host_exists,
+            allowed,
+        }
+    }
+}
+
+/// Every manifest currently registered for this host, across browsers.
+pub fn installed() -> Vec<InstalledHost> {
+    [Browser::Firefox, Browser::Chrome, Browser::Chromium]
+        .into_iter()
+        .filter_map(InstalledHost::read)
+        .collect()
 }
 
 fn home_dir() -> PathBuf {
@@ -124,6 +196,42 @@ mod tests {
             json!(["chrome-extension://ext@x/"])
         );
         assert!(value.get("allowed_extensions").is_none());
+    }
+
+    #[test]
+    fn installed_host_reads_a_chrome_manifest() {
+        let value = manifest(
+            Browser::Chrome,
+            Path::new("/definitely/not/here/shard-native-host"),
+            &["hncbbogcaopcdchipoahpphhpfccgmai".into()],
+        );
+        let host = InstalledHost::from_manifest(
+            Browser::Chrome,
+            PathBuf::from("/tmp/com.shard.native_host.json"),
+            &value,
+        );
+        assert_eq!(host.browser, Browser::Chrome);
+        assert_eq!(
+            host.allowed,
+            vec!["chrome-extension://hncbbogcaopcdchipoahpphhpfccgmai/"]
+        );
+        assert_eq!(
+            host.host_path.as_deref(),
+            Some(Path::new("/definitely/not/here/shard-native-host"))
+        );
+        assert!(!host.host_exists);
+    }
+
+    #[test]
+    fn installed_host_reads_a_firefox_manifest() {
+        let value = manifest(Browser::Firefox, Path::new("/bin/true"), &["ext@x".into()]);
+        let host = InstalledHost::from_manifest(
+            Browser::Firefox,
+            PathBuf::from("/tmp/com.shard.native_host.json"),
+            &value,
+        );
+        assert_eq!(host.allowed, vec!["ext@x"]);
+        assert!(host.host_exists);
     }
 
     #[test]
