@@ -5,6 +5,11 @@
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+/// Largest accepted frame, newline included. The biggest legitimate request
+/// carries at most 16 browser headers of 8 KiB plus URL and paths, so one
+/// MiB bounds a peer's memory use with ample headroom.
+pub const MAX_FRAME: usize = 1024 * 1024;
+
 pub fn encode_frame(message: &impl Serialize) -> Vec<u8> {
     let mut frame = serde_json::to_vec(message).expect("protocol messages always serialize");
     frame.push(b'\n');
