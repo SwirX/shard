@@ -94,8 +94,10 @@ impl ChunkDispatcher {
         self.attempts[index].fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    pub fn reset_progress(&self, index: usize) {
-        self.downloaded[index].store(0, Ordering::SeqCst);
+    /// Bytes already on disk for this chunk (from a resumed sidecar or an
+    /// earlier attempt of the same run).
+    pub fn progress(&self, index: usize) -> u64 {
+        self.downloaded[index].load(Ordering::SeqCst)
     }
 
     pub fn record_progress(&self, index: usize, written: u64) {

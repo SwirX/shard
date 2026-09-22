@@ -283,6 +283,18 @@ async fn run_download_one(
 
     let plan = Arc::new(plan);
     let dispatcher = Arc::new(crate::engine::dispatch::ChunkDispatcher::new(plan));
+    if let Some(tx) = progress_tx {
+        // The authoritative segment layout, including what a resume already
+        // has on disk, so clients never have to infer it.
+        let downloaded = (0..dispatcher.total())
+            .map(|index| dispatcher.progress(index))
+            .collect();
+        let _ = tx.try_send(ProgressEvent::Plan {
+            total: size,
+            chunk_size: effective_chunk_size,
+            downloaded,
+        });
+    }
     let writer = Arc::new(open_writer(&dest_path, resumed.is_some())?);
     writer.preallocate(size)?;
 
@@ -1001,6 +1013,9 @@ mod tests {
         file.set_len(body.len() as u64).unwrap();
         file.write_at(&body[0..262144], 0).unwrap();
         file.write_at(&body[524288..786432], 524288).unwrap();
+        // The last chunk was checkpointed as partially downloaded: those bytes
+        // must really be on disk, exactly like a crash-time sidecar.
+        file.write_at(&body[786432..886432], 786432).unwrap();
         file.sync_all().unwrap();
 
         let manager = DownloadManager::new().unwrap();
@@ -1027,6 +1042,14 @@ mod tests {
             server.request_count(),
             5,
             "expected one pending and one partial chunk fetch plus the three preflight probes"
+        );
+        assert!(
+            server
+                .requested_ranges()
+                .iter()
+                .any(|range| range.starts_with("bytes=886432-")),
+            "the partial chunk resumes after its downloaded bytes: {:?}",
+            server.requested_ranges()
         );
         let _ = std::fs::remove_file(&dest);
         let _ = std::fs::remove_file(sidecar_path(&dest));

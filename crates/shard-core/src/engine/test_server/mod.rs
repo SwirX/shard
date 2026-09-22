@@ -12,6 +12,7 @@ pub struct TestServer {
     pub etag: String,
     requests: Arc<AtomicUsize>,
     last_request_headers: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    ranges_seen: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl TestServer {
@@ -30,6 +31,7 @@ impl TestServer {
         let mut features = features;
         features.requests = Arc::clone(&requests);
         features.last_request_headers = Arc::clone(&last_request_headers);
+        let ranges_seen = Arc::clone(&features.ranges_seen);
         tokio::spawn(serve(listener, body_clone, etag_clone, features));
         Self {
             addr,
@@ -37,6 +39,7 @@ impl TestServer {
             etag,
             requests,
             last_request_headers,
+            ranges_seen,
         }
     }
 
@@ -46,6 +49,11 @@ impl TestServer {
 
     pub fn request_count(&self) -> usize {
         self.requests.load(Ordering::SeqCst)
+    }
+
+    /// Every Range header received, in arrival order.
+    pub fn requested_ranges(&self) -> Vec<String> {
+        self.ranges_seen.lock().unwrap().clone()
     }
 
     /// Headers of the most recent request, lowercased names; `None` when the

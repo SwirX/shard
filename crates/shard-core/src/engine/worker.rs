@@ -111,7 +111,6 @@ impl WorkerPool {
             });
         }
         let attempts = self.queue.attempt(index);
-        self.queue.reset_progress(index);
         let chunk = self.queue.chunk(index).clone();
         match self.download_chunk(&chunk, index, worker_id).await {
             Ok(()) => {
@@ -149,8 +148,14 @@ impl WorkerPool {
         index: usize,
         worker_id: usize,
     ) -> DownloadResult<()> {
-        let start = chunk.start;
+        // Continue where a previous attempt, or the sidecar of a resumed
+        // download, stopped: the bytes before `written` are already on disk.
+        let mut written = self.queue.progress(index);
+        let start = chunk.start + written;
         let end = chunk.end;
+        if written >= chunk.range_len() {
+            return Ok(());
+        }
         let response = self
             .http
             .get(&self.metadata.final_url)
@@ -170,13 +175,12 @@ impl WorkerPool {
         validate_content_range(response.headers(), start, end, self.metadata.known_size()?)?;
 
         let mut stream = response.bytes_stream();
-        let mut written = 0u64;
         let mut buffer = Vec::with_capacity(64 * 1024);
         while let Some(item) = self.controller.next_body_chunk(&mut stream).await? {
             let bytes = item?;
             buffer.extend_from_slice(&bytes);
             if buffer.len() >= 32 * 1024 {
-                self.flush_buffer(&mut buffer, &mut written, start, index, worker_id)
+                self.flush_buffer(&mut buffer, &mut written, chunk.start, index, worker_id)
                     .await?;
             }
             if let Some(tx) = &self.progress_tx {
@@ -187,9 +191,9 @@ impl WorkerPool {
                 });
             }
         }
-        self.flush_buffer(&mut buffer, &mut written, start, index, worker_id)
+        self.flush_buffer(&mut buffer, &mut written, chunk.start, index, worker_id)
             .await?;
-        let expected_len = end.saturating_sub(start) + 1;
+        let expected_len = chunk.range_len();
         if written != expected_len {
             return Err(DownloadError::InvalidArgument(format!(
                 "chunk {index}: received {written} bytes, expected {expected_len}"
@@ -208,7 +212,7 @@ impl WorkerPool {
         self: &Arc<Self>,
         buffer: &mut Vec<u8>,
         written: &mut u64,
-        start: u64,
+        chunk_start: u64,
         index: usize,
         worker_id: usize,
     ) -> DownloadResult<()> {
@@ -217,7 +221,7 @@ impl WorkerPool {
         }
         let flushed_len = buffer.len() as u64;
         self.writer
-            .write_at(std::mem::take(buffer), start + *written)
+            .write_at(std::mem::take(buffer), chunk_start + *written)
             .await?;
         *written += flushed_len;
         self.queue.record_progress(index, *written);
