@@ -27,3 +27,8 @@ quick-xml = "0.37"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Dependency debug info dominates the target directory (GBs per toolchain) and
+# is rarely stepped into. Workspace crates keep full symbols for debugging.
+[profile.dev.package."*"]
+debug = false
