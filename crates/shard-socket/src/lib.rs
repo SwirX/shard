@@ -6,13 +6,14 @@
 //! pair used by the CLI, the GUI and the native-messaging host.
 
 use async_trait::async_trait;
-use shard_rpc::framing::{decode_frame, encode_frame};
+use shard_rpc::framing::{MAX_FRAME, decode_frame, encode_frame};
 use shard_rpc::{DownloadInfo, Request, Response, ServerEvent};
 use std::path::Path;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 pub use tokio::net::UnixListener;
 use tokio::net::UnixStream;
+use tokio::net::unix::ReadHalf;
 use tokio::sync::broadcast;
 
 #[async_trait]
@@ -41,13 +42,31 @@ pub async fn serve(listener: UnixListener, handler: Arc<dyn Handler>) -> std::io
     }
 }
 
+/// Read one newline-terminated frame, refusing lines over [`MAX_FRAME`] so a
+/// local peer cannot grow the daemon's memory without bound.
+async fn read_frame(reader: &mut BufReader<ReadHalf<'_>>) -> std::io::Result<Option<String>> {
+    let mut line = Vec::new();
+    let mut limited = reader.take(MAX_FRAME as u64 + 1);
+    let read = limited.read_until(b'\n', &mut line).await?;
+    if read == 0 {
+        return Ok(None);
+    }
+    if line.len() > MAX_FRAME {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "frame exceeds MAX_FRAME",
+        ));
+    }
+    Ok(Some(String::from_utf8_lossy(&line).into_owned()))
+}
+
 async fn handle_connection(
     mut stream: UnixStream,
     handler: Arc<dyn Handler>,
 ) -> std::io::Result<()> {
     let (reader, mut writer) = stream.split();
-    let mut lines = BufReader::new(reader).lines();
-    while let Some(line) = lines.next_line().await? {
+    let mut reader = BufReader::new(reader);
+    while let Some(line) = read_frame(&mut reader).await? {
         if line.is_empty() {
             continue;
         }
@@ -133,6 +152,12 @@ async fn read_line(stream: &mut UnixStream, out: &mut Vec<u8>) -> std::io::Resul
             return Ok(());
         }
         out.push(byte[0]);
+        if out.len() > MAX_FRAME {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "frame exceeds MAX_FRAME",
+            ));
+        }
     }
 }
 
@@ -182,6 +207,33 @@ mod tests {
 
         client.stream.shutdown().await.unwrap();
         assert!(client.request(&Request::Ping).await.is_err());
+        serve.abort();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn oversized_frames_are_refused() {
+        let dir = std::env::temp_dir().join("shard-socket-test-oversize");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("control.sock");
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+
+        let handler: Arc<dyn Handler> = Arc::new(PingHandler);
+        let serve = tokio::spawn(async move { serve(listener, handler).await });
+
+        let mut stream = UnixStream::connect(&path).await.unwrap();
+        let junk = vec![b'x'; MAX_FRAME + 32];
+        // The server stops reading at the cap and closes, so the write may
+        // fail; what matters is that nothing is served on this connection.
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(5), stream.write_all(&junk)).await;
+        let mut buf = [0u8; 16];
+        let read = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf))
+            .await
+            .expect("the server closes the connection")
+            .unwrap_or(0);
+        assert_eq!(read, 0, "an oversized frame must not be answered");
         serve.abort();
         let _ = std::fs::remove_file(&path);
     }

@@ -22,6 +22,13 @@ impl Daemon {
     /// control socket and per-download sockets).
     pub fn new(run_dir: &Path) -> std::io::Result<Self> {
         std::fs::create_dir_all(run_dir)?;
+        // The control socket grants full download control: keep the run
+        // directory private to the user that owns the daemon.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(run_dir, std::fs::Permissions::from_mode(0o700))?;
+        }
         Ok(Self {
             socket_path: run_dir.join(SOCKET_NAME),
         })
@@ -50,6 +57,12 @@ impl Daemon {
         };
         let _ = std::fs::remove_file(&self.socket_path);
         let listener = UnixListener::bind(&self.socket_path)?;
+        // Only the owning user may talk to the daemon.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&self.socket_path, std::fs::Permissions::from_mode(0o600))?;
+        }
         eprintln!("shard daemon: listening on {}", self.socket_path.display());
 
         let handler = Arc::new(HandlerBridge { backend });
