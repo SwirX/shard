@@ -248,6 +248,15 @@ impl DaemonBackend {
         if let Err(rejection) = validate_destination(&dest_path) {
             return rejection.into_response();
         }
+        // Only acknowledge a hand-off that can actually land: an unwritable
+        // destination must fail synchronously so the browser keeps its copy.
+        if let Err(err) = shard_core::engine::disk::check_writable(&dest_path) {
+            return Rejection {
+                code: "destination_unwritable",
+                message: format!("cannot write to {}: {err}", dest_path.display()),
+            }
+            .into_response();
+        }
         let context = match validate_browser_context(headers) {
             Ok(context) => context,
             Err(rejection) => return rejection.into_response(),
@@ -340,29 +349,7 @@ impl DaemonBackend {
     }
 
     fn resolve_dest(&self, dest: Option<String>) -> (PathBuf, Option<FiletypeRouting>) {
-        match dest {
-            Some(dest) => (expand_tilde(&dest), None),
-            None => {
-                let base = expand_tilde(&self.conf.download.download_dir);
-                (
-                    base.clone(),
-                    Some(FiletypeRouting {
-                        dirs: [
-                            ("video", self.conf.filetype.video.as_str()),
-                            ("image", self.conf.filetype.image.as_str()),
-                            ("audio", self.conf.filetype.audio.as_str()),
-                            ("archive", self.conf.filetype.archive.as_str()),
-                            ("document", self.conf.filetype.document.as_str()),
-                            ("other", self.conf.filetype.other.as_str()),
-                        ]
-                        .into_iter()
-                        .map(|(category, leaf)| (category.to_string(), leaf.to_string()))
-                        .collect(),
-                        other: self.conf.filetype.other.clone(),
-                    }),
-                )
-            }
-        }
+        resolve_dest_for(&self.conf, dest)
     }
 
     async fn list(&self) -> Response {
@@ -633,7 +620,7 @@ async fn complete_download(
     entry: &Entry,
     outcome: Result<shard_core::engine::DownloadOutcome, shard_core::engine::DownloadError>,
 ) {
-    let (status, final_url, size, sha256) = match outcome {
+    let (status, final_url, size, sha256, final_dest) = match outcome {
         Ok(outcome) => match outcome.status {
             OutcomeStatus::Completed => {
                 crate::cli::notify::download_finished(&outcome);
@@ -642,6 +629,7 @@ async fn complete_download(
                     Some(outcome.final_url.clone()),
                     Some(outcome.size),
                     Some(outcome.sha256.clone()),
+                    Some(outcome.dest_path.clone()),
                 )
             }
             OutcomeStatus::Cancelled => {
@@ -651,17 +639,21 @@ async fn complete_download(
                     Some(outcome.final_url),
                     Some(0),
                     Some(String::new()),
+                    None,
                 )
             }
         },
         Err(err) => {
             crate::cli::notify::download_failed(&entry.url, &err.to_string());
-            (EntryStatus::Failed, None, None, None)
+            (EntryStatus::Failed, None, None, None, None)
         }
     };
     let mut registry = state.registry.lock().await;
     let _ = registry.update(&entry.id, |entry| {
         entry.status = status;
+        if let Some(dest) = final_dest {
+            entry.final_dest = Some(dest);
+        }
         entry.updated_at = iso_now();
     });
     drop(registry);
@@ -813,6 +805,44 @@ fn expand_tilde(path: &str) -> PathBuf {
     }
 }
 
+/// Destination resolution shared by starts and re-attaches. An explicit
+/// directory keeps filetype routing: that is how the original request was
+/// placed, so a resumed request lands on the same file (and finds its sidecar)
+/// instead of writing a second copy next to the routed one.
+fn resolve_dest_for(conf: &Config, dest: Option<String>) -> (PathBuf, Option<FiletypeRouting>) {
+    match dest {
+        Some(dest) => {
+            let path = expand_tilde(&dest);
+            if path.is_dir() {
+                (path, Some(routing_for(conf)))
+            } else {
+                (path, None)
+            }
+        }
+        None => (
+            expand_tilde(&conf.download.download_dir),
+            Some(routing_for(conf)),
+        ),
+    }
+}
+
+fn routing_for(conf: &Config) -> FiletypeRouting {
+    FiletypeRouting {
+        dirs: [
+            ("video", conf.filetype.video.as_str()),
+            ("image", conf.filetype.image.as_str()),
+            ("audio", conf.filetype.audio.as_str()),
+            ("archive", conf.filetype.archive.as_str()),
+            ("document", conf.filetype.document.as_str()),
+            ("other", conf.filetype.other.as_str()),
+        ]
+        .into_iter()
+        .map(|(category, leaf)| (category.to_string(), leaf.to_string()))
+        .collect(),
+        other: conf.filetype.other.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -937,6 +967,30 @@ mod tests {
             started_at: String::new(),
             updated_at: String::new(),
         }
+    }
+
+    #[test]
+    fn directory_destinations_keep_filetype_routing() {
+        let conf = Config::default();
+        let dir = std::env::temp_dir().join("shard-daemon-dest-test-dir");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (path, routing) = resolve_dest_for(&conf, Some(dir.to_string_lossy().into_owned()));
+        assert_eq!(path, dir);
+        assert!(
+            routing.is_some(),
+            "an existing directory must keep filetype routing"
+        );
+
+        let file = dir.join("explicit.bin");
+        let (path, routing) = resolve_dest_for(&conf, Some(file.to_string_lossy().into_owned()));
+        assert_eq!(path, file);
+        assert!(routing.is_none(), "a file path is used as-is");
+
+        let (path, routing) = resolve_dest_for(&conf, None);
+        assert_eq!(path, expand_tilde(&conf.download.download_dir));
+        assert!(routing.is_some(), "the default download dir is routed");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

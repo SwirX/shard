@@ -46,6 +46,16 @@ pub fn check_headroom(path: &Path) -> DownloadResult<()> {
     }
 }
 
+/// Prove that `path` exists (or can be created) and accepts writes, so a
+/// caller only acknowledges a download that can actually land. Creates and
+/// removes a small probe file; leaves nothing behind on success.
+pub fn check_writable(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    let probe = path.join(format!(".shard-write-probe-{}", std::process::id()));
+    std::fs::File::create(&probe)?;
+    std::fs::remove_file(&probe)
+}
+
 /// Preflight decision for a free-byte reading. Split out so the insufficient
 /// branch is unit-testable without filling a real filesystem.
 fn grade_headroom(free: u64) -> DownloadResult<()> {
@@ -92,5 +102,31 @@ mod tests {
     fn grade_refuses_a_critically_low_filesystem() {
         let err = grade_headroom(MIN_HEADROOM_BYTES - 1).unwrap_err();
         matches!(err, DownloadError::InsufficientDiskSpace { .. });
+    }
+
+    #[test]
+    fn writable_destination_passes_and_creates_missing_dirs() {
+        let dir = std::env::temp_dir().join(format!("shard-writable-{}", std::process::id()));
+        let nested = dir.join("a").join("b");
+        check_writable(&nested).expect("a creatable destination is writable");
+        assert!(nested.is_dir());
+        assert_eq!(
+            std::fs::read_dir(&nested).unwrap().count(),
+            0,
+            "the probe file is removed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_destination_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("shard-readonly-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let result = check_writable(&dir);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.is_err(), "a read-only destination must be refused");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
