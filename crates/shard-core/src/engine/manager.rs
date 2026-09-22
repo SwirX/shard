@@ -383,7 +383,7 @@ fn prepare_resume(
         etag: remote.etag.clone(),
         last_modified: remote.last_modified.clone(),
     };
-    match judge_resume(&manifest, &current, local_len) {
+    match judge_resume(&manifest, &current, local_len, &remote.final_url) {
         ResumeVerdict::Continue => Ok(Some(manifest)),
         ResumeVerdict::Refuse(reason) => Err(DownloadError::ResumeRefused(reason)),
     }
