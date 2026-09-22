@@ -127,7 +127,17 @@ pub fn judge_resume(
     manifest: &Manifest,
     current: &RemoteSnapshot,
     local_len: u64,
+    remote_url: &str,
 ) -> ResumeVerdict {
+    // A sidecar only describes the resource it was written for: the same
+    // destination can be reused for a different URL, and without this check
+    // stale complete chunks would be reported as the new download.
+    if !manifest.final_url.is_empty() && manifest.final_url != remote_url {
+        return ResumeVerdict::Refuse(format!(
+            "sidecar belongs to {} but the request resolved to {remote_url}",
+            manifest.final_url
+        ));
+    }
     if local_len != manifest.remote.size {
         return ResumeVerdict::Refuse(format!(
             "local file is {} bytes but the remote is {}",
@@ -162,6 +172,8 @@ pub fn judge_resume(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SAMPLE_URL: &str = "https://cdn.example.com/file.ext";
 
     fn sample_manifest() -> Manifest {
         let template = ManifestTemplate {
@@ -230,7 +242,7 @@ mod tests {
             last_modified: Some("Wed, 02 Sep 2026 14:21:00 GMT".into()),
         };
         assert_eq!(
-            judge_resume(&manifest, &current, 1000),
+            judge_resume(&manifest, &current, 1000, SAMPLE_URL),
             ResumeVerdict::Continue
         );
     }
@@ -244,7 +256,7 @@ mod tests {
             last_modified: None,
         };
         assert!(matches!(
-            judge_resume(&manifest, &current, 1000),
+            judge_resume(&manifest, &current, 1000, SAMPLE_URL),
             ResumeVerdict::Refuse(_)
         ));
     }
@@ -259,7 +271,7 @@ mod tests {
             last_modified: Some("Thu, 03 Sep 2026 09:00:00 GMT".into()),
         };
         assert!(matches!(
-            judge_resume(&manifest, &current, 1000),
+            judge_resume(&manifest, &current, 1000, SAMPLE_URL),
             ResumeVerdict::Refuse(_)
         ));
     }
@@ -275,7 +287,7 @@ mod tests {
             last_modified: None,
         };
         assert_eq!(
-            judge_resume(&manifest, &current, 1000),
+            judge_resume(&manifest, &current, 1000, SAMPLE_URL),
             ResumeVerdict::Continue
         );
     }
@@ -289,7 +301,7 @@ mod tests {
             last_modified: None,
         };
         assert!(matches!(
-            judge_resume(&manifest, &current, 512),
+            judge_resume(&manifest, &current, 512, SAMPLE_URL),
             ResumeVerdict::Refuse(_)
         ));
     }
@@ -303,7 +315,23 @@ mod tests {
             last_modified: None,
         };
         assert!(matches!(
-            judge_resume(&manifest, &current, 1000),
+            judge_resume(&manifest, &current, 1000, SAMPLE_URL),
+            ResumeVerdict::Refuse(_)
+        ));
+    }
+
+    #[test]
+    fn different_url_refuses_resume() {
+        let manifest = sample_manifest();
+        let current = RemoteSnapshot {
+            size: 1000,
+            etag: Some("\"abc\"".into()),
+            last_modified: None,
+        };
+        // Same destination and remote size, but another URL: the sidecar
+        // describes a different resource and must not satisfy this request.
+        assert!(matches!(
+            judge_resume(&manifest, &current, 1000, "http://x/other.bin"),
             ResumeVerdict::Refuse(_)
         ));
     }
