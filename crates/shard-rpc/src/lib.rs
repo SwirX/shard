@@ -7,7 +7,10 @@
 ///   `version` reports the protocol, and `DownloadInfo` gained filename,
 ///   path, mime, speed and eta. Older peers keep working because every new
 ///   field is optional on the wire.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// - 3: `DownloadInfo` gained the authoritative segment map (`segments` with
+///   byte ranges, per-segment progress, state, connection and attempts) plus
+///   `segmentation_revision`. Additive: old peers ignore the fields.
+pub const PROTOCOL_VERSION: u32 = 3;
 
 pub mod framing;
 
@@ -66,7 +69,8 @@ pub enum Response {
         downloads: Vec<DownloadInfo>,
     },
     Status {
-        download: Option<DownloadInfo>,
+        // Boxed: the segment map made DownloadInfo the largest variant by far.
+        download: Option<Box<DownloadInfo>>,
     },
     /// Control request accepted for the given download.
     Ack {
@@ -126,6 +130,45 @@ pub struct DownloadInfo {
     /// Estimated seconds remaining, when size and speed are both known.
     #[serde(default)]
     pub eta: Option<u64>,
+    /// Byte-range plan the engine is actually transferring, in offset order.
+    /// Frontends must render this as-is, never infer boundaries from the
+    /// connection count.
+    #[serde(default)]
+    pub segments: Vec<SegmentInfo>,
+    /// Increments whenever the segment topology changes, so a client can
+    /// discard animations built from an older layout.
+    #[serde(default)]
+    pub segmentation_revision: u64,
+}
+
+/// Lifecycle of one byte-range segment.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SegmentState {
+    #[default]
+    Pending,
+    Downloading,
+    Complete,
+    Failed,
+}
+
+/// One authoritative byte-range segment of a download.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SegmentInfo {
+    /// Stable within one download (download id + plan index).
+    pub id: String,
+    /// Inclusive first byte.
+    pub start: u64,
+    /// Exclusive end byte.
+    pub end: u64,
+    pub downloaded: u64,
+    pub state: SegmentState,
+    /// Connection (worker) currently assigned to the segment.
+    #[serde(default)]
+    pub connection: Option<u32>,
+    /// How many times a worker has started this segment.
+    #[serde(default)]
+    pub attempts: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -144,8 +187,8 @@ mod tests {
     use crate::framing::{decode_frame, encode_frame};
 
     #[test]
-    fn protocol_version_is_one() {
-        assert_eq!(PROTOCOL_VERSION, 2);
+    fn protocol_version_is_current() {
+        assert_eq!(PROTOCOL_VERSION, 3);
     }
 
     #[test]
@@ -220,6 +263,8 @@ mod tests {
             mime: Some("application/octet-stream".into()),
             speed: 2048,
             eta: Some(1),
+            segments: Vec::new(),
+            segmentation_revision: 0,
         };
         for response in [
             Response::Pong,
@@ -228,7 +273,7 @@ mod tests {
                 downloads: vec![info.clone()],
             },
             Response::Status {
-                download: Some(info.clone()),
+                download: Some(Box::new(info.clone())),
             },
             Response::Ack { id: "1a2b".into() },
             Response::Error {

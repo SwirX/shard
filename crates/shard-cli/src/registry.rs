@@ -33,6 +33,14 @@ pub struct Entry {
     pub pid: u32,
     pub started_at: String,
     pub updated_at: String,
+    /// Final size and transferred bytes, persisted on completion so restarted
+    /// clients still render a finished download correctly.
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub downloaded: u64,
+    #[serde(default)]
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -201,6 +209,9 @@ mod tests {
             pid: 1234,
             started_at: iso_now(),
             updated_at: iso_now(),
+            size: 0,
+            downloaded: 0,
+            sha256: None,
         });
         registry.entries.push(Entry {
             id: "new".into(),
@@ -211,6 +222,9 @@ mod tests {
             pid: 1235,
             started_at: iso_now(),
             updated_at: iso_now(),
+            size: 0,
+            downloaded: 0,
+            sha256: None,
         });
         assert_eq!(
             registry.by_id_or_url("new").unwrap().status,
@@ -235,6 +249,9 @@ mod tests {
             pid: 42,
             started_at: iso_now(),
             updated_at: iso_now(),
+            size: 0,
+            downloaded: 0,
+            sha256: None,
         };
         registry.add(&entry).expect("add succeeds");
         registry
@@ -261,6 +278,9 @@ mod tests {
             pid: 7,
             started_at: iso_now(),
             updated_at: iso_now(),
+            size: 0,
+            downloaded: 0,
+            sha256: None,
         };
         registry.add(&entry).expect("add succeeds");
         assert_eq!(registry.entries.len(), 1);

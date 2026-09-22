@@ -746,6 +746,9 @@ async fn run_download_cli(
         pid: std::process::id(),
         started_at: registry::iso_now(),
         updated_at: registry::iso_now(),
+        size: 0,
+        downloaded: 0,
+        sha256: None,
     };
     store.add(&entry)?;
     let history_store = history::History::open()?;
