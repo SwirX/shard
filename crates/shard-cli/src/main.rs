@@ -197,9 +197,25 @@ impl From<ColorArg> for ColorChoice {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    restore_sigpipe();
     let cli = Cli::parse();
     run(cli).await
 }
+
+/// Rust ignores SIGPIPE, so a closed reader (`shard list | head`) turns the
+/// next print into a panic. Restore the default disposition and exit quietly
+/// like every other CLI tool.
+#[cfg(unix)]
+fn restore_sigpipe() {
+    // SAFETY: setting a signal disposition to the default is async-signal safe
+    // and touches no Rust memory.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
+#[cfg(not(unix))]
+fn restore_sigpipe() {}
 
 async fn run(cli: Cli) -> anyhow::Result<()> {
     let json_output = cli.json;
