@@ -12,7 +12,8 @@ parallel and writes them straight into the final file at their own offsets.
   sparse file.
 - Resumable downloads via a versioned `.shard` sidecar manifest with
   crash-safe checkpointing and remote identity validation on resume.
-- Cooperative pause / cancel over a per-download Unix control socket.
+- Cooperative pause / resume / cancel through the daemon control socket
+  (standalone downloads keep their per-download socket).
 - Automatic retries with exponential backoff and jitter.
 - Whole-file SHA-256 verification.
 - Filetype routing: without `-o`, files land in `download_dir/<category>/`
@@ -74,6 +75,22 @@ shard config keys
 | `--max-attempts N` | per-chunk retry attempts (default 5) |
 | `--color auto\|always\|never` | colorize output |
 | `--eyecandy [true\|false]` | prefer Nerd Font glyphs over TTY-safe hash bars |
+
+## Supported media
+
+shard downloads any progressive HTTP(S) resource as one file, including audio
+and video the server sends as a single body (`mp4`, `m4v`, `webm`, `mkv`, `mp3`,
+`flac`, `wav`, ...). The transport is chosen from what the server offers, not
+from the file type: parallel byte ranges when it answers `206`, a single stream
+otherwise.
+
+Adaptive streaming is **not** supported end to end:
+
+| Format | State |
+| --- | --- |
+| HLS (`.m3u8`) | library-only: a segment pipeline with variant selection and AES-128 decryption exists in `shard-core`, but no CLI or daemon command exposes it |
+| DASH (`.mpd`) | parser only: the manifest can be read, but there is no download command |
+| `blob:` / Media Source Extensions URLs | unsupported: the bytes never exist as an addressable resource |
 
 ## Configuration
 
