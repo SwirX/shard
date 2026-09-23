@@ -250,6 +250,7 @@ impl DaemonBackend {
         &self,
         url: &str,
         dest: Option<String>,
+        connections: Option<u32>,
         rate_limit: Option<u64>,
         headers: Vec<(String, String)>,
     ) -> Response {
@@ -278,7 +279,9 @@ impl DaemonBackend {
             url: url.to_string(),
             dest_path: dest_path.clone(),
             chunk_size: self.conf.download.chunk_size,
-            connections: self.conf.download.connections,
+            connections: connections
+                .map(|value| value as usize)
+                .unwrap_or(self.conf.download.connections),
             max_attempts: self.conf.download.max_attempts,
             retry_base_delay: Duration::from_millis(self.conf.download.retry_base_ms),
             retry_max_delay: Duration::from_millis(self.conf.download.retry_max_ms),
@@ -468,10 +471,13 @@ impl Backend for DaemonBackend {
             Request::Start {
                 url,
                 dest,
+                connections,
                 rate_limit,
                 headers,
-                ..
-            } => self.start_download(&url, dest, rate_limit, headers).await,
+            } => {
+                self.start_download(&url, dest, connections, rate_limit, headers)
+                    .await
+            }
             Request::List => self.list().await,
             Request::Status { id } => self.status(&id).await,
             Request::Pause { id } => self.control(&id, Controller::pause).await,
