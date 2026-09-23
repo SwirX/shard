@@ -11,6 +11,14 @@ pub struct PositionalWriter {
 
 impl PositionalWriter {
     pub fn open(path: &Path) -> DownloadResult<Self> {
+        // An explicit output path may point into directories that do not
+        // exist yet; creating them matches what a user expects from -o.
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent)?;
+        }
         let file = File::create(path)?;
         Ok(Self {
             file: Arc::new(file),
@@ -87,5 +95,15 @@ mod tests {
         writer.preallocate(4 * 1024 * 1024).unwrap();
         assert_eq!(writer.current_len().unwrap(), 4 * 1024 * 1024);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn open_creates_missing_parent_directories() {
+        let dir = std::env::temp_dir().join(format!("shard-writer-parents-{}", std::process::id()));
+        let nested = dir.join("a").join("b").join("out.bin");
+        let writer = PositionalWriter::open(&nested).expect("open creates parents");
+        writer.preallocate(4).unwrap();
+        assert!(nested.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
