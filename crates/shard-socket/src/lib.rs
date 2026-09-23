@@ -286,6 +286,8 @@ mod tests {
             mime: None,
             speed: 0,
             eta: None,
+            segments: Vec::new(),
+            segmentation_revision: 0,
         };
         let (bus, _) = broadcast::channel(16);
         let handler: Arc<dyn Handler> = Arc::new(WatchHandler {

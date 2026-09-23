@@ -9,7 +9,7 @@ use shard_core::engine::{
     RateLimiter,
 };
 use shard_daemon::{Backend, Daemon};
-use shard_rpc::{DownloadInfo, DownloadStatus, Request, Response};
+use shard_rpc::{DownloadInfo, DownloadStatus, Request, Response, SegmentInfo, SegmentState};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -139,6 +139,17 @@ struct DaemonState {
     speeds: Arc<Mutex<HashMap<String, SpeedSample>>>,
     global_limit: Option<RateLimiter>,
     bus: broadcast::Sender<Vec<DownloadInfo>>,
+    /// Authoritative byte-range telemetry per download, mirrored from the
+    /// engine's progress stream and read by every snapshot.
+    segments: Arc<Mutex<HashMap<String, SegmentMap>>>,
+}
+
+/// Segment layout and progress for one download. The revision changes when
+/// the topology changes, so clients can drop animations built on an old one.
+#[derive(Clone, Default)]
+struct SegmentMap {
+    revision: u64,
+    segments: Vec<SegmentInfo>,
 }
 
 struct DaemonBackend {
@@ -196,6 +207,7 @@ impl DaemonBackend {
                 speeds: Arc::new(Mutex::new(HashMap::new())),
                 global_limit,
                 bus,
+                segments: Arc::new(Mutex::new(HashMap::new())),
             },
             resolver: RemoteResolver::new()?,
             url_cache,
@@ -307,6 +319,9 @@ impl DaemonBackend {
             pid: std::process::id(),
             started_at: iso_now(),
             updated_at: iso_now(),
+            size: 0,
+            downloaded: 0,
+            sha256: None,
         };
         let mut registry = self.state.registry.lock().await;
         let _ = registry.add(&entry);
@@ -317,22 +332,55 @@ impl DaemonBackend {
         let forwarder = state.clone();
         tokio::spawn(async move {
             let mut chunk_written: HashMap<usize, u64> = HashMap::new();
+            let mut segments: Vec<SegmentInfo> = Vec::new();
             let mut total = 0u64;
             let mut last_emit = Instant::now() - Duration::from_millis(250);
             while let Some(event) = progress_rx.recv().await {
                 match event {
                     ProgressEvent::Start { total: t, .. } => total = t,
+                    ProgressEvent::Plan {
+                        total: t,
+                        chunk_size,
+                        downloaded,
+                    } => {
+                        total = t;
+                        // The engine's own chunk layout is the only source of
+                        // segment boundaries; seed it with resumed bytes.
+                        for (index, bytes) in downloaded.iter().enumerate() {
+                            chunk_written.insert(index, *bytes);
+                        }
+                        segments = plan_segments(&forwarder_id, t, chunk_size, &downloaded);
+                    }
+                    ProgressEvent::ChunkStarted { worker, index } => {
+                        if let Some(segment) = segments.get_mut(index) {
+                            segment.state = SegmentState::Downloading;
+                            segment.connection = Some(worker as u32);
+                            segment.attempts += 1;
+                        }
+                    }
                     ProgressEvent::ChunkAdvanced { index, written, .. } => {
                         chunk_written.insert(index, written);
+                        if let Some(segment) = segments.get_mut(index) {
+                            segment.downloaded = written;
+                        }
                     }
-                    _ => {}
+                    ProgressEvent::ChunkComplete { index, .. } => {
+                        if let Some(segment) = segments.get_mut(index) {
+                            segment.downloaded = segment.end - segment.start;
+                            segment.state = SegmentState::Complete;
+                            segment.connection = None;
+                            chunk_written.insert(index, segment.downloaded);
+                        }
+                    }
                 }
                 if last_emit.elapsed() >= Duration::from_millis(250) {
+                    publish_segments(&forwarder, &forwarder_id, &segments).await;
                     let done: u64 = chunk_written.values().sum();
                     emit_snapshot(&forwarder, &forwarder_id, total, done, false).await;
                     last_emit = Instant::now();
                 }
             }
+            publish_segments(&forwarder, &forwarder_id, &segments).await;
             let done: u64 = chunk_written.values().sum();
             emit_snapshot(&forwarder, &forwarder_id, total, done, false).await;
         });
@@ -363,14 +411,16 @@ impl DaemonBackend {
         let controllers = self.state.controllers.lock().await;
         let live = self.state.live_bytes.lock().await;
         let registry = self.state.registry.lock().await;
+        let segments = self.state.segments.lock().await;
         match registry.by_id_or_url(needle) {
             Some(entry) => Response::Status {
-                download: Some(to_info(
+                download: Some(Box::new(to_info(
                     entry,
                     &controllers,
                     live.get(&entry.id).copied(),
                     &speeds,
-                )),
+                    segments.get(&entry.id),
+                ))),
             },
             None => Response::Status { download: None },
         }
@@ -390,9 +440,11 @@ impl DaemonBackend {
                 },
             }
         };
-        // Pausing or resuming changes the visible status without producing
-        // progress events, so push a snapshot or watchers never see it.
+        // Pausing or resuming changes the measurement baseline: drop the
+        // speed sample so the next rate is measured from a fresh one instead
+        // of mixing in the pause gap or the post-resume burst.
         if matches!(response, Response::Ack { .. }) {
+            self.state.speeds.lock().await.remove(id);
             broadcast_snapshot(&self.state).await;
         }
         response
@@ -403,7 +455,8 @@ impl DaemonBackend {
         let controllers = self.state.controllers.lock().await;
         let live = self.state.live_bytes.lock().await;
         let registry = self.state.registry.lock().await;
-        snapshot_info(&registry.entries, &controllers, &live, &speeds)
+        let segments = self.state.segments.lock().await;
+        snapshot_info(&registry.entries, &controllers, &live, &speeds, &segments)
     }
 }
 
@@ -458,6 +511,7 @@ fn to_info(
     controllers: &HashMap<String, Controller>,
     live: Option<(u64, u64)>,
     speeds: &HashMap<String, SpeedSample>,
+    segments: Option<&SegmentMap>,
 ) -> DownloadInfo {
     let paused = entry.status == EntryStatus::Downloading
         && controllers
@@ -473,7 +527,7 @@ fn to_info(
             EntryStatus::Failed => DownloadStatus::Failed,
         }
     };
-    let (size, done_bytes) = live.unwrap_or((0, 0));
+    let (size, done_bytes) = live.unwrap_or((entry.size, entry.downloaded));
     let filename = entry
         .final_dest
         .as_ref()
@@ -508,6 +562,8 @@ fn to_info(
         mime: mime_from_name(&filename),
         speed,
         eta,
+        segments: segments.map(|map| map.segments.clone()).unwrap_or_default(),
+        segmentation_revision: segments.map(|map| map.revision).unwrap_or(0),
     }
 }
 
@@ -559,11 +615,62 @@ fn snapshot_info(
     controllers: &HashMap<String, Controller>,
     live: &HashMap<String, (u64, u64)>,
     speeds: &HashMap<String, SpeedSample>,
+    segments: &HashMap<String, SegmentMap>,
 ) -> Vec<DownloadInfo> {
     entries
         .iter()
-        .map(|entry| to_info(entry, controllers, live.get(&entry.id).copied(), speeds))
+        .map(|entry| {
+            to_info(
+                entry,
+                controllers,
+                live.get(&entry.id).copied(),
+                speeds,
+                segments.get(&entry.id),
+            )
+        })
         .collect()
+}
+
+/// Build the authoritative segment list from the engine's plan. Byte ranges
+/// come from the chunk layout, never from the connection count.
+fn plan_segments(
+    download_id: &str,
+    total: u64,
+    chunk_size: u64,
+    downloaded: &[u64],
+) -> Vec<SegmentInfo> {
+    downloaded
+        .iter()
+        .enumerate()
+        .map(|(index, bytes)| {
+            let start = index as u64 * chunk_size;
+            let end = (start + chunk_size).min(total);
+            SegmentInfo {
+                id: format!("{download_id}:{index}"),
+                start,
+                end,
+                downloaded: *bytes,
+                state: if *bytes >= end - start {
+                    SegmentState::Complete
+                } else if *bytes > 0 {
+                    SegmentState::Downloading
+                } else {
+                    SegmentState::Pending
+                },
+                connection: None,
+                attempts: 0,
+            }
+        })
+        .collect()
+}
+
+async fn publish_segments(state: &DaemonState, id: &str, segments: &[SegmentInfo]) {
+    let mut map = state.segments.lock().await;
+    let entry = map.entry(id.to_string()).or_default();
+    if entry.segments.len() != segments.len() {
+        entry.revision += 1;
+    }
+    entry.segments = segments.to_vec();
 }
 
 async fn emit_snapshot(state: &DaemonState, id: &str, total: u64, done: u64, finished: bool) {
@@ -597,7 +704,8 @@ async fn emit_snapshot(state: &DaemonState, id: &str, total: u64, done: u64, fin
         live.insert(id.to_string(), (total, done));
     }
     let registry = state.registry.lock().await;
-    let snapshot = snapshot_info(&registry.entries, &controllers, &live, &speeds);
+    let segments = state.segments.lock().await;
+    let snapshot = snapshot_info(&registry.entries, &controllers, &live, &speeds, &segments);
     let _ = state.bus.send(snapshot);
 }
 
@@ -607,11 +715,13 @@ async fn broadcast_snapshot(state: &DaemonState) {
     let controllers = state.controllers.lock().await;
     let live = state.live_bytes.lock().await;
     let registry = state.registry.lock().await;
+    let segments = state.segments.lock().await;
     let _ = state.bus.send(snapshot_info(
         &registry.entries,
         &controllers,
         &live,
         &speeds,
+        &segments,
     ));
 }
 
@@ -651,6 +761,11 @@ async fn complete_download(
     let mut registry = state.registry.lock().await;
     let _ = registry.update(&entry.id, |entry| {
         entry.status = status;
+        if status == EntryStatus::Completed {
+            entry.size = size.unwrap_or(0);
+            entry.downloaded = entry.size;
+            entry.sha256 = sha256.clone();
+        }
         if let Some(dest) = final_dest {
             entry.final_dest = Some(dest);
         }
@@ -966,6 +1081,9 @@ mod tests {
             pid: 1,
             started_at: String::new(),
             updated_at: String::new(),
+            size: 0,
+            downloaded: 0,
+            sha256: None,
         }
     }
 
@@ -991,6 +1109,26 @@ mod tests {
         assert_eq!(path, expand_tilde(&conf.download.download_dir));
         assert!(routing.is_some(), "the default download dir is routed");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_segments_cover_the_file_once_and_seed_resumed_bytes() {
+        let segments = plan_segments("dl", 1000, 256, &[256, 100, 0, 0]);
+        assert_eq!(segments.len(), 4);
+        assert_eq!(segments[0].start, 0);
+        assert_eq!(segments[0].end, 256);
+        assert_eq!(
+            segments[3].end, 1000,
+            "the last segment is clipped to the size"
+        );
+        for window in segments.windows(2) {
+            assert_eq!(window[0].end, window[1].start);
+        }
+        assert_eq!(segments[0].state, SegmentState::Complete);
+        assert_eq!(segments[1].state, SegmentState::Downloading);
+        assert_eq!(segments[1].downloaded, 100);
+        assert_eq!(segments[2].state, SegmentState::Pending);
+        assert_eq!(segments[0].id, "dl:0");
     }
 
     #[test]
@@ -1048,7 +1186,13 @@ mod tests {
                 speed: 2_000,
             },
         );
-        let info = to_info(&entry, &HashMap::new(), Some((10_000, 4_000)), &speeds);
+        let info = to_info(
+            &entry,
+            &HashMap::new(),
+            Some((10_000, 4_000)),
+            &speeds,
+            None,
+        );
         assert_eq!(info.filename, "archive.zip");
         assert_eq!(info.mime.as_deref(), Some("application/zip"));
         assert_eq!(info.speed, 2_000);
@@ -1061,7 +1205,7 @@ mod tests {
             "https://example.com/a.bin",
             Some("/tmp/downloads/Other/real-name.mp4"),
         );
-        let info = to_info(&entry, &HashMap::new(), None, &HashMap::new());
+        let info = to_info(&entry, &HashMap::new(), None, &HashMap::new(), None);
         assert_eq!(info.filename, "real-name.mp4");
         assert_eq!(info.path, "/tmp/downloads/Other/real-name.mp4");
         assert_eq!(info.mime.as_deref(), Some("video/mp4"));

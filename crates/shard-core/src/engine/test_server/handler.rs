@@ -36,6 +36,8 @@ pub struct ServerFeatures {
     /// Best-effort capture of the request headers (lowercased name -> value)
     /// of the most recent connection, for asserting round-tripped headers.
     pub last_request_headers: Arc<Mutex<HashMap<String, String>>>,
+    /// Every `Range` header received, in arrival order.
+    pub ranges_seen: Arc<Mutex<Vec<String>>>,
 }
 
 impl Default for ServerFeatures {
@@ -51,6 +53,7 @@ impl Default for ServerFeatures {
             hide_content_length: false,
             get_status: None,
             last_request_headers: Arc::new(Mutex::new(HashMap::new())),
+            ranges_seen: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -118,6 +121,9 @@ async fn handle_connection(
             .and_then(|line| line.split_once(':').map(|(_, v)| v.trim().to_string()))
     };
     let range_text = header("range");
+    if let Some(range) = &range_text {
+        features.ranges_seen.lock().unwrap().push(range.clone());
+    }
     let raw_range = range_text
         .as_deref()
         .and_then(|range| parse_single_range(range, body.len()));

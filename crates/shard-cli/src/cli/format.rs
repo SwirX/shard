@@ -145,6 +145,9 @@ mod tests {
             status: crate::registry::EntryStatus::Completed,
             started_at: "2026-09-15T09:00:00Z".into(),
             updated_at: "2026-09-15T09:01:00Z".into(),
+            size: 0,
+            downloaded: 0,
+            sha256: None,
         }
     }
 
@@ -182,6 +185,8 @@ mod tests {
             mime: None,
             speed: 2048,
             eta: Some(1),
+            segments: Vec::new(),
+            segmentation_revision: 0,
         };
         let row = live_row(&info);
         assert_eq!(row.status, "downloading");

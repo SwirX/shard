@@ -56,6 +56,18 @@ impl ProgressTracker {
                     self.worker_active_chunk[worker] = None;
                 }
             }
+            ProgressEvent::Plan {
+                total,
+                chunk_size,
+                downloaded,
+            } => {
+                self.total = Some(total);
+                self.chunk_size = Some(chunk_size);
+                for (index, bytes) in downloaded.into_iter().enumerate() {
+                    self.ensure_index(index);
+                    self.written[index] = bytes;
+                }
+            }
         }
     }
 

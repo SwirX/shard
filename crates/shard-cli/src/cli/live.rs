@@ -154,6 +154,8 @@ mod tests {
             mime: None,
             speed: 0,
             eta: None,
+            segments: Vec::new(),
+            segmentation_revision: 0,
         }
     }
 
