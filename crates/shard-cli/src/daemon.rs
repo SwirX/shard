@@ -325,6 +325,7 @@ impl DaemonBackend {
             size: 0,
             downloaded: 0,
             sha256: None,
+            error: None,
         };
         let mut registry = self.state.registry.lock().await;
         let _ = registry.add(&entry);
@@ -561,8 +562,8 @@ fn to_info(
         status,
         size,
         done_bytes,
-        sha256: String::new(),
-        error: None,
+        sha256: entry.sha256.clone().unwrap_or_default(),
+        error: entry.error.clone(),
         filename: filename.clone(),
         path,
         mime: mime_from_name(&filename),
@@ -736,7 +737,7 @@ async fn complete_download(
     entry: &Entry,
     outcome: Result<shard_core::engine::DownloadOutcome, shard_core::engine::DownloadError>,
 ) {
-    let (status, final_url, size, sha256, final_dest) = match outcome {
+    let (status, final_url, size, sha256, final_dest, failure) = match outcome {
         Ok(outcome) => match outcome.status {
             OutcomeStatus::Completed => {
                 crate::cli::notify::download_finished(&outcome);
@@ -746,6 +747,7 @@ async fn complete_download(
                     Some(outcome.size),
                     Some(outcome.sha256.clone()),
                     Some(outcome.dest_path.clone()),
+                    None,
                 )
             }
             OutcomeStatus::Cancelled => {
@@ -756,12 +758,14 @@ async fn complete_download(
                     Some(0),
                     Some(String::new()),
                     None,
+                    None,
                 )
             }
         },
         Err(err) => {
-            crate::cli::notify::download_failed(&entry.url, &err.to_string());
-            (EntryStatus::Failed, None, None, None, None)
+            let reason = err.to_string();
+            crate::cli::notify::download_failed(&entry.url, &reason);
+            (EntryStatus::Failed, None, None, None, None, Some(reason))
         }
     };
     let mut registry = state.registry.lock().await;
@@ -775,6 +779,7 @@ async fn complete_download(
         if let Some(dest) = final_dest {
             entry.final_dest = Some(dest);
         }
+        entry.error = failure;
         entry.updated_at = iso_now();
     });
     drop(registry);
@@ -1090,6 +1095,7 @@ mod tests {
             size: 0,
             downloaded: 0,
             sha256: None,
+            error: None,
         }
     }
 

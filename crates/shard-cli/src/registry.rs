@@ -41,6 +41,9 @@ pub struct Entry {
     pub downloaded: u64,
     #[serde(default)]
     pub sha256: Option<String>,
+    /// Last failure reason, so a restarted client can explain a failed row.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -212,6 +215,7 @@ mod tests {
             size: 0,
             downloaded: 0,
             sha256: None,
+            error: None,
         });
         registry.entries.push(Entry {
             id: "new".into(),
@@ -225,6 +229,7 @@ mod tests {
             size: 0,
             downloaded: 0,
             sha256: None,
+            error: None,
         });
         assert_eq!(
             registry.by_id_or_url("new").unwrap().status,
@@ -252,6 +257,7 @@ mod tests {
             size: 0,
             downloaded: 0,
             sha256: None,
+            error: None,
         };
         registry.add(&entry).expect("add succeeds");
         registry
@@ -281,6 +287,7 @@ mod tests {
             size: 0,
             downloaded: 0,
             sha256: None,
+            error: None,
         };
         registry.add(&entry).expect("add succeeds");
         assert_eq!(registry.entries.len(), 1);

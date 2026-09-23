@@ -749,6 +749,7 @@ async fn run_download_cli(
         size: 0,
         downloaded: 0,
         sha256: None,
+        error: None,
     };
     store.add(&entry)?;
     let history_store = history::History::open()?;
