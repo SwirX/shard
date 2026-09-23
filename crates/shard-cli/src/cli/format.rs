@@ -148,6 +148,7 @@ mod tests {
             size: 0,
             downloaded: 0,
             sha256: None,
+            error: None,
         }
     }
 

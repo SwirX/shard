@@ -267,7 +267,17 @@ async fn run_download_one(
     // A ranges-negotiating source always discloses the total via
     // Content-Range, so the size is guaranteed to be present here.
     let size = remote.known_size()?;
-    let resumed = prepare_resume(options, &remote, size, &dest_path)?;
+    let resumed = match prepare_resume(options, &remote, size, &dest_path) {
+        Ok(resumed) => resumed,
+        // A sidecar that describes another resource must not be trusted, but
+        // it is not an error either: keep it with its file and step the new
+        // download aside instead of overwriting someone else's data.
+        Err(DownloadError::ResumeRefused(_)) => {
+            dest_path = auto_rename_if_present(&dest_path, false);
+            None
+        }
+        Err(err) => return Err(err),
+    };
     if resumed.is_none() {
         // Fresh download: step aside when the destination is already taken.
         dest_path = auto_rename_if_present(&dest_path, false);
@@ -1056,7 +1066,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn identity_change_refuses_resume() {
+    async fn identity_change_starts_fresh_beside_the_old_file() {
         let body = deterministic_body(2 * 1024 * 1024, 555);
         let server = TestServer::spawn(body.clone()).await;
         let dest = std::env::temp_dir().join("shard-resume-refused.bin");
@@ -1088,7 +1098,7 @@ mod tests {
         file.set_len(body.len() as u64).unwrap();
 
         let manager = DownloadManager::new().unwrap();
-        let result = manager
+        let outcome = manager
             .download(
                 &DownloadOptions {
                     url: server.url(),
@@ -1100,10 +1110,21 @@ mod tests {
                 },
                 None,
             )
-            .await;
+            .await
+            .expect("a mismatched sidecar must not fail the download");
+        assert_eq!(outcome.status, OutcomeStatus::Completed);
+
+        // The old resource keeps its file and sidecar; the new download lands
+        // in a renamed sibling with the right bytes.
+        let sibling = std::env::temp_dir().join("shard-resume-refused (2).bin");
+        assert_eq!(std::fs::read(&sibling).unwrap(), body);
+        assert_eq!(std::fs::metadata(&dest).unwrap().len(), body.len() as u64);
+        assert!(sidecar_path(&dest).exists());
+
         let _ = std::fs::remove_file(&dest);
         let _ = std::fs::remove_file(sidecar_path(&dest));
-        assert!(matches!(result, Err(DownloadError::ResumeRefused(_))));
+        let _ = std::fs::remove_file(&sibling);
+        let _ = std::fs::remove_file(sidecar_path(&sibling));
     }
 
     #[tokio::test]
