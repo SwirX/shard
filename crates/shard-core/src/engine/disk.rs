@@ -9,14 +9,11 @@ use std::path::Path;
 pub const MIN_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Free bytes on the filesystem backing `path`. The file need not exist yet:
-/// only its parent directory is resolved, so an about-to-be-created download
-/// target reports the real device it will land on.
+/// the nearest existing ancestor is resolved, so an about-to-be-created
+/// download target reports the real device it will land on.
 pub fn free_bytes(path: &Path) -> std::io::Result<u64> {
-    let probe = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let resolved = std::fs::canonicalize(probe).unwrap_or_else(|_| probe.to_path_buf());
+    let resolved = std::fs::canonicalize(existing_ancestor(path))
+        .unwrap_or_else(|_| existing_ancestor(path).to_path_buf());
     let stat = unsafe {
         let mut st: libc::statvfs = std::mem::zeroed();
         let c_path = std::ffi::CString::new(resolved.as_os_str().as_encoded_bytes())
@@ -27,6 +24,20 @@ pub fn free_bytes(path: &Path) -> std::io::Result<u64> {
         st
     };
     Ok(stat.f_bsize.saturating_mul(stat.f_bavail))
+}
+
+/// The path itself when it exists, otherwise its closest existing ancestor.
+fn existing_ancestor(path: &Path) -> &Path {
+    let mut probe = path;
+    loop {
+        if probe.exists() {
+            return probe;
+        }
+        match probe.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => probe = parent,
+            _ => return Path::new("."),
+        }
+    }
 }
 
 /// True when the filesystem behind `path` currently reports at least
@@ -46,12 +57,20 @@ pub fn check_headroom(path: &Path) -> DownloadResult<()> {
     }
 }
 
-/// Prove that `path` exists (or can be created) and accepts writes, so a
-/// caller only acknowledges a download that can actually land. Creates and
-/// removes a small probe file; leaves nothing behind on success.
+/// Prove that `path` (a file or directory target) can be written, so a caller
+/// only acknowledges a download that can actually land. Probes the parent of
+/// a file target - never creates the target itself - and leaves nothing
+/// behind on success.
 pub fn check_writable(path: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(path)?;
-    let probe = path.join(format!(".shard-write-probe-{}", std::process::id()));
+    let dir = if path.is_dir() {
+        path
+    } else {
+        path.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    };
+    std::fs::create_dir_all(dir)?;
+    let probe = dir.join(format!(".shard-write-probe-{}", std::process::id()));
     std::fs::File::create(&probe)?;
     std::fs::remove_file(&probe)
 }
@@ -109,9 +128,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("shard-writable-{}", std::process::id()));
         let nested = dir.join("a").join("b");
         check_writable(&nested).expect("a creatable destination is writable");
-        assert!(nested.is_dir());
+        assert!(nested.parent().unwrap().is_dir());
+        assert!(
+            !nested.exists(),
+            "a file target must not be created as a directory"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writable_directory_target_is_probed_in_place() {
+        let dir = std::env::temp_dir().join(format!("shard-writable-dir-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        check_writable(&dir).expect("an existing directory is writable");
         assert_eq!(
-            std::fs::read_dir(&nested).unwrap().count(),
+            std::fs::read_dir(&dir).unwrap().count(),
             0,
             "the probe file is removed"
         );
